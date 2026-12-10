@@ -341,111 +341,871 @@ controllers:
     publish_current_state: true
     publish_full_debug_state: true    
   cartesian_robust_impedance:
-    # ---------------------------------------------------------------------------
-    # Robust Impedance Controller, RIC
+    # =========================================================================
+    # ROBUST IMPEDANCE CONTROLLER (RIC)
+    # =========================================================================
     #
-    # Free-space impedance version for now:
+    # Cartesian tracking error:
+    #
+    #   e     = x_des - x
+    #   e_dot = xdot_des - xdot
+    #
+    # Desired impedance acceleration:
     #
     #   a_imp = task_acceleration_scale *
-    #           M_imp^{-1} (D_imp * e_dot + K_imp * e)
+    #           M_imp^{-1} *
+    #           (D_imp * e_dot + K_imp * e + W_ext - W_des)
+    #
+    # Sliding variable:
     #
     #   s = e_dot + Lambda * e
     #
-    #   W_nom = Mx * a_imp + Cx + Gx
-    #   W_rob = K1 * s + K2 * tanh(kappa * s)
-    #   tau   = Jx^T * (W_nom + W_rob)
+    # Nominal operational-space wrench:
     #
-    # TCP external wrench will be added in the next step.
-    # ---------------------------------------------------------------------------
+    #   W_nom = Mx * a_imp + Cx + Gx - W_ext
+    #
+    # Robust compensation wrench:
+    #
+    #   W_rob = K1 * s + K2 * tanh(kappa * s)
+    #
+    # Commanded joint torque:
+    #
+    #   tau = Jx^T * (W_nom + W_rob)
+    #
+    # The external wrench subtraction in W_nom is conditional on
+    # subtract_external_wrench_from_command.
+    #
+    # IMPORTANT:
+    # The robust compensation term modifies the effective impedance
+    # behaviour. Larger robust gains improve disturbance rejection,
+    # but may reduce compliance and increase actuator effort.
+    # =========================================================================
 
-    # Desired Cartesian impedance model.
-    # Position entries: x, y, z.
-    # Orientation entries: rx, ry, rz.
+
+    # =========================================================================
+    # 1. TRANSLATIONAL IMPEDANCE PARAMETERS
+    # =========================================================================
+
+    # Virtual Cartesian mass [kg].
+    #
+    # Determines how strongly the TCP accelerates in response to
+    # position errors, velocity errors and external forces.
+    #
+    # Increase:
+    #   + Gentler acceleration.
+    #   + Slower dynamic response.
+    #   - Slower convergence.
+    #   - Lower damping ratio if damping remains unchanged.
+    #
+    # Decrease:
+    #   + Faster acceleration and response.
+    #   - Larger torque demands.
+    #   - Potentially more aggressive transient behaviour.
+    #
+    # Does not directly determine nominal steady-state displacement.
+    #
+    # Entries: [Mx, My, Mz]
     impedance_mass_position: [2.5, 2.5, 2.5]
-    impedance_damping_position: [90.0, 90.0, 120.0]
-    impedance_stiffness_position: [1200.0, 1200.0, 1600.0]
 
-    impedance_mass_orientation: [1.0, 1.0, 1.0]
+
+    # Virtual Cartesian damping [N*s/m].
+    #
+    # Generates a corrective action proportional to velocity error.
+    # Physically represents a virtual viscous damper.
+    #
+    # Increase:
+    #   + Suppresses oscillations and overshoot.
+    #   + Improves energy dissipation in the nominal impedance model.
+    #   - Excessive damping slows convergence.
+    #   - May increase instantaneous effort during fast motion.
+    #
+    # Decrease:
+    #   + Allows faster, less resisted motion.
+    #   - Increases oscillation and overshoot risk.
+    #
+    # Critical damping for each nominal decoupled axis:
+    #
+    #   D_critical = 2 * sqrt(M_imp * K_imp)
+    #
+    # Entries: [Dx, Dy, Dz]
+    impedance_damping_position: [80.0, 80.0, 80.0]
+
+
+    # Virtual Cartesian stiffness [N/m].
+    #
+    # Generates a restoring action proportional to position error.
+    # Physically represents a virtual spring between the actual TCP
+    # and the desired TCP position.
+    #
+    # Increase:
+    #   + Reduces steady-state position error under constant loads.
+    #   + Generally improves position convergence.
+    #   - Reduces compliance.
+    #   - Increases acceleration and torque demands.
+    #   - May produce oscillations if damping is insufficient.
+    #
+    # Decrease:
+    #   + Increases compliance during physical interaction.
+    #   + Reduces corrective effort for a given position error.
+    #   - Increases steady-state displacement under external forces.
+    #
+    # Ideal nominal static relationship:
+    #
+    #   displacement = external_force / stiffness
+    #
+    # This relationship is modified by robust compensation,
+    # regularization, model errors and actuator saturation.
+    #
+    # Entries: [Kx, Ky, Kz]
+    impedance_stiffness_position: [1200.0, 1200.0, 1200.0]
+
+
+    # =========================================================================
+    # 2. ROTATIONAL IMPEDANCE PARAMETERS
+    # =========================================================================
+
+    # Virtual rotational inertia [kg*m^2].
+    #
+    # Rotational equivalent of virtual Cartesian mass.
+    #
+    # Increase:
+    #   Slower angular acceleration and orientation response.
+    #
+    # Decrease:
+    #   Faster angular response and potentially larger effort demands.
+    #
+    # Mainly relevant for 6-DoF Cartesian pose control.
+    #
+    # Entries: [Irx, Iry, Irz]
+    impedance_mass_orientation: [0.0, 0.0, 0.0]
+
+
+    # Virtual rotational damping [N*m*s/rad].
+    #
+    # Opposes angular velocity error.
+    #
+    # Increase:
+    #   Reduces rotational oscillations and angular overshoot.
+    #
+    # Decrease:
+    #   Allows less resisted angular motion.
+    #
+    # Zero disables the nominal rotational damping contribution.
     impedance_damping_orientation: [0.0, 0.0, 0.0]
+
+
+    # Virtual rotational stiffness [N*m/rad].
+    #
+    # Generates a restoring moment proportional to orientation error.
+    #
+    # Increase:
+    #   Improves orientation convergence but reduces rotational
+    #   compliance.
+    #
+    # Decrease:
+    #   Allows greater rotational compliance.
+    #
+    # Zero disables the nominal rotational restoring contribution.
+    # Appropriate for the current 3-DoF translational task.
     impedance_stiffness_orientation: [0.0, 0.0, 0.0]
 
-    # Kept for compatibility with the copied RIDOSC parameter parser.
-    # In the new RIC command law, impedance_* gains generate a_imp.
-    kp_position: [200.0, 200.0, 200.0]
+
+    # =========================================================================
+    # 3. LEGACY CARTESIAN PD PARAMETERS
+    # =========================================================================
+    #
+    # Retained for compatibility with the RIDOSC parameter parser.
+    #
+    # In the current RIC formulation, impedance_mass,
+    # impedance_damping and impedance_stiffness generate a_imp.
+    #
+    # These parameters are therefore not expected to influence the
+    # RIC command law, unless explicitly used elsewhere in the code.
+    # =========================================================================
+
+    # Legacy proportional position gains.
+    # In a conventional Cartesian PD controller, larger values
+    # produce stronger position-error correction.
+    kp_position: [400.0, 400.0, 400.0]
+
+    # Legacy derivative position gains.
+    # In a conventional Cartesian PD controller, larger values
+    # produce stronger velocity-error correction.
     kd_position: [20.0, 20.0, 20.0]
+
+    # Legacy proportional orientation gains.
     kp_orientation: [0.0, 0.0, 0.0]
+
+    # Legacy derivative orientation gains.
     kd_orientation: [0.0, 0.0, 0.0]
 
-    # Robust sliding variable.
+
+    # =========================================================================
+    # 4. ROBUST SLIDING VARIABLE
+    # =========================================================================
+    #
+    #   s = e_dot + Lambda * e
+    #
+    # Ideally, when the sliding manifold s = 0 is reached:
+    #
+    #   e_dot = -Lambda * e
+    #
+    # The position error then follows exponential convergence.
+    # =========================================================================
+
+    # Translational sliding convergence rate [1/s].
+    #
+    # Determines the relative importance of position error
+    # compared with velocity error in the sliding variable.
+    #
+    # Increase:
+    #   + Faster theoretical convergence on the sliding manifold.
+    #   + Stronger robust correction for a given position error.
+    #   - Larger commanded wrench.
+    #   - Increased risk of torque saturation and oscillation.
+    #
+    # Decrease:
+    #   + Gentler robust position correction.
+    #   - Slower convergence.
+    #
+    # Theoretical sliding-manifold time constant:
+    #
+    #   time_constant = 1 / Lambda
+    #
+    # Lambda does not independently generate a corrective wrench
+    # when both K1 and K2 are zero.
     lambda_position: [15.0, 15.0, 15.0]
+
+
+    # Rotational sliding convergence rate [1/s].
+    #
+    # Same interpretation as lambda_position, but for orientation
+    # error and angular velocity error.
+    #
+    # Zero removes orientation error from the rotational
+    # sliding variable.
     lambda_orientation: [0.0, 0.0, 0.0]
 
-    # Robust wrench term.
-    k1_position: [50.0, 50.0, 50.0]
+
+    # =========================================================================
+    # 5. ROBUST WRENCH COMPENSATION
+    # =========================================================================
+    #
+    #   W_rob = K1 * s + K2 * tanh(kappa * s)
+    #
+    # The linear and nonlinear terms provide additional correction
+    # against tracking errors and modelling disturbances.
+    # =========================================================================
+
+    # Linear translational sliding gain [N*s/m].
+    #
+    # Generates a wrench proportional to the sliding variable.
+    #
+    #   W_rob_linear = K1 * s
+    #
+    # Because s includes position and velocity error, this term
+    # introduces additional effective stiffness and damping:
+    #
+    #   K_rob_linear = K1 * Lambda
+    #   D_rob_linear = K1
+    #
+    # Increase:
+    #   + Stronger tracking correction.
+    #   + Improved disturbance rejection.
+    #   + Reduced residual position error.
+    #   - Reduced compliance.
+    #   - Larger torque demand.
+    #
+    # Decrease:
+    #   + Gentler and more compliant behaviour.
+    #   - Weaker correction against disturbances.
+    #
+    # Zero disables the linear robust term.
+    k1_position: [0.0, 0.0, 0.0]
+
+
+    # Linear rotational sliding gain [N*m*s/rad].
+    #
+    # Rotational equivalent of k1_position.
+    #
+    # Zero disables the linear rotational robust term.
     k1_orientation: [0.0, 0.0, 0.0]
 
-    k2_position: [50.0, 50.0, 50.0]
+
+    # Nonlinear translational robust gain [N].
+    #
+    #   W_rob_nonlinear = K2 * tanh(kappa * s)
+    #
+    # Defines the maximum absolute nonlinear corrective force
+    # available along each Cartesian axis.
+    #
+    # Increase:
+    #   + Stronger disturbance rejection.
+    #   + Improved convergence under model uncertainty.
+    #   - Greater resistance to external forces.
+    #   - Reduced effective compliance.
+    #   - Greater oscillation and saturation risk.
+    #
+    # Decrease:
+    #   + Smoother, more compliant interaction.
+    #   - Reduced nonlinear corrective authority.
+    #
+    # Unlike the linear K1 term, the nonlinear contribution
+    # is bounded by +/- K2.
+    #
+    # Zero disables the nonlinear robust term.
+    k2_position: [0.0, 0.0, 0.0]
+
+
+    # Nonlinear rotational robust gain [N*m].
+    #
+    # Defines the maximum absolute nonlinear corrective moment
+    # along each rotational task axis.
+    #
+    # Zero disables the nonlinear rotational robust term.
     k2_orientation: [0.0, 0.0, 0.0]
 
-    tanh_kappa: 25.0
 
+    # Hyperbolic tangent steepness coefficient.
+    #
+    #   tanh(kappa * s)
+    #
+    # Provides a continuous approximation of the discontinuous
+    # sign(s) function used in classical sliding-mode control.
+    #
+    # Increase:
+    #   + Stronger nonlinear correction near zero sliding error.
+    #   + Narrower transition boundary layer.
+    #   - Increased sensitivity to measurement noise.
+    #   - Increased oscillation and chattering-like behaviour risk.
+    #
+    # Decrease:
+    #   + Smoother corrective action.
+    #   + Wider transition boundary layer.
+    #   - Weaker correction near zero sliding error.
+    #
+    # Near s = 0:
+    #
+    #   tanh(kappa * s) approximately equals kappa * s
+    #
+    # Therefore the approximate local robust sliding gain is:
+    #
+    #   K_rob_local = K1 + K2 * kappa
+    #
+    # For dimensional consistency, kappa has inverse units of
+    # the corresponding sliding variable. A shared scalar is
+    # used here for translational and rotational components.
+    tanh_kappa: 20.0
+
+
+    # =========================================================================
+    # 6. INITIAL DESIRED CARTESIAN STATE
+    # =========================================================================
+
+    # When activated, initialize the desired TCP pose using
+    # the current measured TCP pose.
+    #
+    # true:
+    #   Prevents sudden startup motion towards an arbitrary target.
+    #   The controller initially attempts to hold the current pose.
+    #
+    # false:
+    #   Allows initialization using a predefined desired pose,
+    #   when one has been supplied.
+    #
+    # Does not prevent subsequent Cartesian reference commands.
     hold_initial_position: true
+
+
+    # Initial desired Cartesian position [m].
+    #
+    # Entries: [x, y, z]
+    #
+    # Empty:
+    #   Initialize using the current TCP position.
     x_des: []
+
+
+    # Initial desired Cartesian translational velocity [m/s].
+    #
+    # Entries: [vx, vy, vz]
+    #
+    # Empty:
+    #   Use the controller's default velocity initialization.
     xdot_des: []
+
+
+    # Initial desired Cartesian orientation.
+    #
+    # Empty:
+    #   Use the controller's default orientation initialization.
+    #
+    # For a nonempty value, use the representation expected by
+    # the controller's parameter parser.
     orientation_des: []
 
+
+    # =========================================================================
+    # 7. SMM KINEMATICS AND DYNAMICS DATA
+    # =========================================================================
+
+    # Directory containing synthesized SMM kinematic parameters.
+    #
+    # Used for forward kinematics, TCP pose calculation and
+    # Jacobian evaluation.
+    #
+    # Incorrect or outdated data can cause tracking errors,
+    # incorrect Jacobians and instability.
     kinematics_data_dir: "/home/nikos/ros2_ws/src/smm_class_pkgs/smm_data/synthesis/yaml"
+
+
+    # Directory containing synthesized SMM dynamic parameters.
+    #
+    # Used for inertia, Coriolis/centrifugal and gravity terms.
+    #
+    # Dynamic model inaccuracies can produce residual tracking
+    # errors and increase the required robust compensation.
     dynamics_data_dir: "/home/nikos/ros2_ws/src/smm_class_pkgs/smm_data/synthesis/yaml"
 
+
+    # Representation used by the SMM dynamics implementation
+    # for gravitational terms.
+    #
+    # Must be consistent with the synthesized robot model.
+    # This is a mathematical representation selection,
+    # not a controller tuning gain.
     gravity_representation: "body"
+
+
+    # Reference coordinate system for Cartesian control,
+    # desired TCP states and transformed external wrenches.
+    #
+    # Incorrect frame alignment can cause the controller to
+    # respond in incorrect Cartesian directions.
     fixed_frame: "world"
 
+
+    # =========================================================================
+    # 8. OPERATIONAL-SPACE DYNAMICS
+    # =========================================================================
+
+    # Method used to calculate operational-space dynamics:
+    #
+    #   Mx = inverse(Jx * inverse(Mq) * Jx^T)
+    #
+    # exact:
+    #   Uses exact inversion.
+    #   Accurate in well-conditioned configurations.
+    #   Potentially excessive values near singularities.
+    #
+    # damped:
+    #   Uses regularized inversion.
+    #   Reduces numerical amplification near singularities.
+    #   Introduces approximation errors.
+    #
+    # exact_with_damped_fallback:
+    #   Attempts the exact method first and uses the damped
+    #   method when the exact calculation fails.
+    #
+    # Important:
+    # A severely ill-conditioned matrix may still be invertible.
+    # Therefore fallback alone does not necessarily prevent
+    # excessive torque demands before singularity detection.
     operational_dynamics_method: "exact_with_damped_fallback"
+
+
+    # Regularization parameter for damped operational-space
+    # dynamics calculations.
+    #
+    # Increase:
+    #   + Stronger numerical regularization.
+    #   + Reduced amplification near singular configurations.
+    #   - Greater deviation from exact operational dynamics.
+    #   - Potentially poorer tracking or impedance accuracy.
+    #
+    # Decrease:
+    #   + Closer approximation to exact dynamics.
+    #   - Greater sensitivity to small singular values.
+    #
+    # Relevant when the damped method or damped fallback is used.
     operational_damping: 0.05
 
-    # For impedance, 1.0 is OK because M_imp already scales the response.
-    # If it is aggressive, reduce to 0.5.
-    task_acceleration_scale: 0.5
 
+    # Global scaling of the desired impedance acceleration.
+    #
+    #   a_imp = scale * M_imp^{-1} *
+    #           (D_imp * e_dot + K_imp * e + W_ext - W_des)
+    #
+    # 1.0:
+    #   Full nominal impedance acceleration.
+    #
+    # Increase:
+    #   + More aggressive acceleration and correction.
+    #   - Larger torque demands and possible oscillation.
+    #
+    # Decrease:
+    #   + Gentler transient behaviour.
+    #   + Lower nominal corrective effort.
+    #   - Slower response.
+    #
+    # This changes the realized dynamic impedance behaviour.
+    # It does not directly scale the separate robust wrench term.
+    task_acceleration_scale: 1.0
+
+
+    # =========================================================================
+    # 9. JACOBIAN CONDITIONING PROTECTION
+    # =========================================================================
+    #
+    # Jacobian condition number:
+    #
+    #   condition_number = sigma_max / sigma_min
+    #
+    # A large condition number indicates that the robot has
+    # difficulty producing motion along certain task directions.
+    # =========================================================================
+
+    # Soft Jacobian condition threshold.
+    #
+    # Defines the beginning of the controller's configured
+    # conditioning-protection region.
+    #
+    # Lower value:
+    #   Activates the relevant protection mechanisms earlier.
+    #
+    # Higher value:
+    #   Permits operation in more poorly conditioned regions.
+    #
+    # Actual protected quantities depend on the implementation.
     condition_soft_limit: 500.0
+
+
+    # Hard Jacobian condition threshold.
+    #
+    # Defines the upper conditioning threshold used by the
+    # implemented scaling or protection logic.
+    #
+    # Lower value:
+    #   More conservative operation near singularities.
+    #
+    # Higher value:
+    #   Greater exposure to numerical amplification.
+    #
+    # This parameter alone does not guarantee that the
+    # controller stops or deactivates at this threshold.
     condition_hard_limit: 2000.0
+
+
+    # Enables conditioning-dependent orientation scaling.
+    #
+    # Intended to reduce the rotational task contribution
+    # when operational conditioning deteriorates.
+    #
+    # Primarily relevant for 6-DoF pose control.
+    # Does not necessarily protect a purely translational task.
     orientation_condition_scaling: true
 
+
+    # =========================================================================
+    # 10. JOINT EFFORT LIMITS
+    # =========================================================================
+
+    # Default maximum absolute joint effort [N*m for rotary joints].
+    #
+    # Used as the general effort limit or fallback limit.
+    #
+    # Increase:
+    #   Allows larger corrective torque.
+    #   Does not resolve the cause of excessive torque demand.
+    #
+    # Decrease:
+    #   Restricts commanded torque.
+    #   May prevent convergence when required effort is unavailable.
+    #
+    # Effort limits should be selected from actuator capabilities,
+    # not used as ordinary controller tuning gains.
     effort_limit: 80.0
+
+
+    # Individual joint effort limits [N*m].
+    #
+    # Based on the previously observed controller behaviour:
+    #
+    #   Joint 1: 80 Nm
+    #   Joint 2: 55 Nm
+    #   Joint 3: 55 Nm, using the repeated final entry.
+    #
+    # Sustained saturation means the requested control action
+    # cannot be fully delivered to the robot.
     joint_effort_limits: [80.0, 55.0]
 
+
+    # =========================================================================
+    # 11. JOINT VELOCITY PROTECTION
+    # =========================================================================
+
+    # Enables joint velocity limiting/protection logic.
+    #
+    # true:
+    #   Applies the implemented velocity-dependent braking action.
+    #
+    # This can modify the nominal Cartesian impedance response
+    # when a joint approaches its velocity limit.
     enforce_velocity_limits: true
+
+
+    # Default maximum joint angular velocity [rad/s].
+    #
+    # 4.0841 rad/s is approximately 39 rpm.
+    #
+    # Lower value:
+    #   More conservative permitted joint motion.
+    #
+    # Higher value:
+    #   Allows faster motion before protection intervenes.
     default_velocity_limit: 4.0841
+
+
+    # Joint velocity soft margin.
+    #
+    # Controls how early the soft velocity protection begins
+    # before the configured velocity limit is reached.
+    #
+    # Larger margin:
+    #   Earlier braking intervention, potentially gentler motion.
+    #
+    # Smaller margin:
+    #   Later and potentially more abrupt intervention.
+    #
+    # Exact margin interpretation depends on the implementation.
     velocity_soft_margin: 0.25
+
+
+    # Velocity-dependent braking gain.
+    #
+    # Determines the strength of the additional braking effort
+    # generated by the velocity protection mechanism.
+    #
+    # Increase:
+    #   + Stronger suppression of excessive joint velocities.
+    #   - May introduce abrupt corrective torque or oscillations.
+    #
+    # Decrease:
+    #   + Gentler braking.
+    #   - Weaker suppression of excessive velocity.
     velocity_brake_gain: 15.0
+
+
+    # Individual joint angular velocity limits [rad/s].
+    #
+    # A single value is intended to provide a common limit
+    # for all active rotary joints through the parameter parser.
     joint_velocity_limits: [4.0841]
 
+
+    # =========================================================================
+    # 12. CONTROLLER DEBUGGING AND VISUALIZATION
+    # =========================================================================
+
+    # Publish Cartesian tracking error.
+    # Used for convergence monitoring and calibration plots.
     publish_error_state: true
+
+    # Publish the internally accepted desired Cartesian state.
+    # Useful for verifying reference reception.
     publish_desired_state: true
+
+    # Publish the actual TCP Cartesian state.
+    # Required by the incremental Cartesian reference node.
     publish_current_state: true
+
+    # Enable additional diagnostic quantities, including
+    # Jacobian conditioning, singular values and controller efforts.
+    #
+    # Useful during development and calibration.
+    #
+    # Extensive debug publishing may increase computational
+    # and ROS communication overhead.
     publish_full_debug_state: true
-    # ---------------------------------------------------------------------------
-    # External TCP interaction wrench.
+
+
+    # =========================================================================
+    # 13. EXTERNAL TCP WRENCH FEEDBACK
+    # =========================================================================
     #
     # Required convention:
-    #   external_wrench = environment-on-robot wrench at TCP,
-    #                     expressed in fixed_frame/world.
     #
-    # Raw force_sensor_meas_frame data must be transformed before this controller.
-    # ---------------------------------------------------------------------------
-    use_external_wrench: true
+    #   W_ext = environment-on-robot wrench at the TCP,
+    #           expressed in fixed_frame/world.
+    #
+    # The raw K3D40 measurement must first undergo the appropriate
+    # sensor-axis transformation and payload compensation.
+    # =========================================================================
+
+    # Enables external wrench feedback in the impedance law.
+    #
+    # true:
+    #   The measured external wrench contributes to the desired
+    #   impedance acceleration.
+    #
+    # false:
+    #   The measured external wrench is not used by the control law.
+    #   Physical forces can still act on the robot through the
+    #   actual plant dynamics.
+    use_external_wrench: false
+
+
+    # Subtract the measured external wrench from the nominal
+    # operational-space command:
+    #
+    #   W_nom = Mx * a_imp + Cx + Gx - W_ext
+    #
+    # This accounts for the fact that the physical external wrench
+    # already acts on the robot dynamics.
+    #
+    # true:
+    #   Intended nominal impedance dynamics with external-force
+    #   compensation.
+    #
+    # false:
+    #   The physical force acts directly on the plant without
+    #   this explicit cancellation term.
+    #
+    # Incorrect wrench sign or magnitude can significantly
+    # degrade the resulting interaction behaviour.
     subtract_external_wrench_from_command: true
+
+
+    # Require the received wrench message frame to match
+    # the controller's configured fixed_frame.
+    #
+    # Prevents accidental use of sensor-frame force components
+    # directly in world-frame Cartesian equations.
     require_external_wrench_frame_match: true
 
+
+    # Sign multiplier applied to the received external wrench.
+    #
+    # +1.0:
+    #   Preserves the received force convention.
+    #
+    # -1.0:
+    #   Reverses the force convention.
+    #
+    # Must be established experimentally during calibration.
+    # This is not a convergence tuning parameter.
     external_wrench_sign: 1.0
+
+
+    # Maximum permitted external wrench measurement age [s].
+    #
+    # Shorter timeout:
+    #   Detects stale sensor measurements more quickly.
+    #   May reject valid measurements if communication is slow.
+    #
+    # Longer timeout:
+    #   More tolerant of communication delays.
+    #   Allows stale measurements to influence control for longer.
+    #
+    # The response after timeout depends on the controller's
+    # implemented stale-data handling.
     external_wrench_timeout: 0.2
+
+
+    # External wrench low-pass filter coefficient.
+    #
+    # Assuming the implemented first-order filter:
+    #
+    #   filtered = alpha * measured
+    #              + (1 - alpha) * previous_filtered
+    #
+    # Increase towards 1.0:
+    #   + Faster response to external force changes.
+    #   - Greater sensitivity to noise.
+    #
+    # Decrease towards 0.0:
+    #   + Stronger smoothing.
+    #   - Larger phase lag and slower force response.
+    #
+    # Excessive filtering delay can degrade contact stability.
     external_wrench_filter_alpha: 0.2
 
+
+    # Force measurement deadband [N].
+    #
+    # Suppresses small force readings caused by measurement noise
+    # or small residual calibration errors.
+    #
+    # Increase:
+    #   + Reduces sensitivity to small unwanted signals.
+    #   - Reduces sensitivity to small real interaction forces.
+    #
+    # Decrease:
+    #   + Improves small-force sensitivity.
+    #   - Increases sensitivity to measurement noise.
+    #
+    # Should not be used to hide systematic payload gravity errors.
     external_wrench_deadband_force: 0.2
+
+
+    # Moment measurement deadband [N*m].
+    #
+    # Rotational equivalent of external_wrench_deadband_force.
+    #
+    # Relevant when measured moments are included in the task.
     external_wrench_deadband_torque: 0.02
 
+
+    # Maximum accepted external force magnitude/component [N],
+    # according to the implemented saturation method.
+    #
+    # Protects the control law against excessive force readings.
+    #
+    # Lower value:
+    #   Restricts the force feedback contribution.
+    #
+    # Higher value:
+    #   Allows larger measured forces to affect the controller.
+    #
+    # Does not physically limit the force applied to the robot.
     external_wrench_limit_force: 50.0
+
+
+    # Maximum accepted external moment magnitude/component [N*m],
+    # according to the implemented saturation method.
+    #
+    # Rotational equivalent of external_wrench_limit_force.
     external_wrench_limit_torque: 10.0
 
+
+    # =========================================================================
+    # 14. DESIRED INTERACTION WRENCH
+    # =========================================================================
+
+    # Desired translational interaction force [N].
+    #
+    # Entries: [Fx_des, Fy_des, Fz_des]
+    #
+    # Contributes to the impedance equation through:
+    #
+    #   W_ext - W_des
+    #
+    # Zero:
+    #   Conventional compliance around the desired Cartesian pose.
+    #
+    # Nonzero:
+    #   Introduces a desired interaction-force reference.
+    #
+    # Exact force tracking is not guaranteed because the final
+    # equilibrium also depends on position error, virtual stiffness,
+    # robust compensation and environmental stiffness.
     desired_wrench_position: [0.0, 0.0, 0.0]
+
+
+    # Desired rotational interaction moment [N*m].
+    #
+    # Entries: [Mx_des, My_des, Mz_des]
+    #
+    # Zero is appropriate for the current force-only,
+    # 3-DoF translational calibration experiments.
     desired_wrench_orientation: [0.0, 0.0, 0.0]

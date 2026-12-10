@@ -25,6 +25,8 @@ find_package(realtime_tools REQUIRED)
 find_package(smm_screws REQUIRED)
 
 find_package(geometry_msgs REQUIRED)
+find_package(tf2 REQUIRED)
+find_package(tf2_ros REQUIRED)
 
 # =============================================================================
 # Core controller utilities library
@@ -57,6 +59,38 @@ target_link_libraries(smm_controller_core
     smm_screws::ScrewsDynamicsNdof
     smm_screws::ScrewsKinematicsNdof
     smm_screws::robot_yaml_loader_ndof
+)
+
+# =============================================================================
+# Diagnostic tools
+# =============================================================================
+add_executable(
+  smm_kinematics_tf_alignment_check_node
+  src/tools/smm_kinematics_tf_alignment_check_node.cpp
+)
+
+target_include_directories(
+  smm_kinematics_tf_alignment_check_node
+  PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+
+target_link_libraries(
+  smm_kinematics_tf_alignment_check_node
+  PRIVATE
+    smm_controller_core
+
+    rclcpp::rclcpp
+
+    ${sensor_msgs_TARGETS}
+    ${geometry_msgs_TARGETS}
+
+    tf2::tf2
+    tf2_ros::tf2_ros
+
+    Eigen3::Eigen
+    yaml-cpp
 )
 
 # =============================================================================
@@ -155,10 +189,11 @@ install(
     smm_controller_core
     smm_joint_space_controllers
     smm_cartesian_space_controllers
+    smm_kinematics_tf_alignment_check_node
   EXPORT export_smm_controllers
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
-  RUNTIME DESTINATION bin
+  RUNTIME DESTINATION bin 
 )
 
 install(
@@ -175,6 +210,12 @@ install(
     smm_joint_space_controllers.xml
     smm_cartesian_space_controllers.xml
   DESTINATION share/${PROJECT_NAME}
+)
+
+install(
+  TARGETS
+    smm_kinematics_tf_alignment_check_node
+  RUNTIME DESTINATION lib/${PROJECT_NAME}
 )
 
 # =============================================================================
@@ -194,6 +235,8 @@ ament_export_dependencies(
   sensor_msgs
   trajectory_msgs
   geometry_msgs
+  tf2
+  tf2_ros
 
   realtime_tools
   smm_screws
@@ -208,5 +251,27 @@ if(BUILD_TESTING)
   set(ament_cmake_cpplint_FOUND TRUE)
   ament_lint_auto_find_test_dependencies()
 endif()
+
+# ============================================================
+# Offline SMM dynamics validation executable
+# ============================================================
+
+add_executable(smm_dynamics_validation
+  test/smm_dynamics_validation.cpp
+)
+
+target_include_directories(smm_dynamics_validation PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_link_libraries(smm_dynamics_validation
+  PRIVATE
+    smm_controller_core
+    Eigen3::Eigen
+)
+
+install(TARGETS smm_dynamics_validation
+  DESTINATION lib/${PROJECT_NAME}
+)
 
 ament_package()

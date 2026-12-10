@@ -28,4 +28,50 @@ ros2 launch smm_gazebo_sim spawn_smm_gazebo_control_with_rviz.launch.py \
   ros2 topic echo /smm_cartesian_controller/task_force
   
   
+REAL ROBOT CONTROL PIPELNE
   
+Gazebo ApplyLinkWrench
+  applies external force at TCP/tool contact link
+        ↓
+Gazebo physics transmits force through tool
+        ↓
+Gazebo force_torque sensor on force_sensor__massage_tool senses reaction force
+        ↓
+ros_gz_bridge bridges raw sensor force
+        ↓
+smm_k3d40_wrench_transform_node
+  sensor frame → world frame
+  uses only Fx,Fy,Fz
+  torque = 0
+        ↓
+/smm_cartesian_controller/external_wrench
+        ↓
+Robust impedance controller
+
+Physical analogue =
+environment/human applies force at the massage tool / TCP contact point
+→ force passes through the tool
+→ K3D40 force sensor measures the transmitted 3-axis force
+→ transform node converts sensor-frame force to world/TCP convention
+→ controller receives /smm_cartesian_controller/external_wrench
+
+The controller should not read the raw Gazebo force sensor topic directly. It should read the transformed output, exactly like the real robot will.
+The real K3D40-50N is a 3-axis force sensor, rated Fx = 50 N, Fy = 50 N, Fz = 50 N. So the simulated pipeline should use only force x/y/z; 
+Torque should be zero or ignored for real-sensor consistency.
+
+>> for force applie to TCP, this must be a physical dummy link:
+massage_tool
+    fixed joint
+tcp_contact_link
+    fixed frame coincident with TCP
+    Then apply the wrench to: smm::tcp_contact_link
+
+Complete chain sequence:
+robot side → force_sensor → sensor joint → massage_tool/tcp_contact_link → external force
+
+The correct physical-analogue test is:
+apply Gazebo wrench at TCP/tool
++
+sensor plugin measures it
++
+bridge/transform node publishes to controller
