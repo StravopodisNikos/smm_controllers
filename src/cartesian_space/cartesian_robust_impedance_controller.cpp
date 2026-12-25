@@ -1012,12 +1012,14 @@ void CartesianRobustImpedanceController::desiredCartesianCallback(
     return;
   }
 
-  RCLCPP_INFO(
-    get_node()->get_logger(),
-    "Accepted desired Cartesian TCP pose. Position: [%.4f, %.4f, %.4f]",
-    x_des_eig_(0),
-    x_des_eig_(1),
-    x_des_eig_(2));
+  RCLCPP_DEBUG_THROTTLE(
+      get_node()->get_logger(),
+      *get_node()->get_clock(),
+      1000,
+      "Accepted desired Cartesian TCP pose. Position: [%.4f, %.4f, %.4f]",
+      x_des_eig_(0),
+      x_des_eig_(1),
+      x_des_eig_(2));
 }
 
 bool CartesianRobustImpedanceController::acceptDesiredCartesianState(
@@ -1225,37 +1227,16 @@ bool CartesianRobustImpedanceController::computeCartesianInvDynCommand()
   }
 
   /*
-   * Robust Impedance Controller, RIC.
+   * Robust Impedance Controller (RIC).
    *
-   * Current version:
-   *   free-space impedance, no measured TCP interaction wrench yet.
+   * Supports free-space and interaction control, depending
+   * on the external wrench configuration.
    *
    * Controller convention:
    *   e     = desired - current
    *   e_dot = desired_velocity - current_velocity
-   *
-   * Desired task-space impedance acceleration:
-   *
-   *   a_imp =
-   *     task_acceleration_scale *
-   *     M_imp^{-1} (D_imp * e_dot + K_imp * e)
-   *
-   * Robust operational-space wrench:
-   *
-   *   s = e_dot + Lambda * e
-   *
-   *   W_nom =
-   *     Mx * a_imp + Cx + Gx
-   *
-   *   W_rob =
-   *     K1 * s + K2 * tanh(kappa * s)
-   *
-   *   W_total =
-   *     W_nom + W_rob
-   *
-   *   tau =
-   *     Jx^T * W_total
    */
+
   updateExternalWrenchForControl();
 
   impedance_acceleration_.setZero();
@@ -1269,28 +1250,30 @@ bool CartesianRobustImpedanceController::computeCartesianInvDynCommand()
     /*
      * Real-test-aligned robust interaction impedance.
      *
-     * Convention:
-     *   e     = desired - current
-     *   e_dot = desired_velocity - current_velocity
+     * W_ext: environment-on-robot wrench at TCP,
+     *        expressed in fixed_frame/world.
      *
-     *   W_ext = environment-on-robot wrench at TCP, expressed in fixed_frame/world
-     *   W_des = desired interaction wrench at TCP, expressed in fixed_frame/world
+     * W_des: desired interaction wrench at TCP,
+     *        expressed in fixed_frame/world.
      *
-     *   a_imp =
-     *     task_acceleration_scale *
-     *     M_imp^{-1}
-     *     (
-     *       D_imp * e_dot
-     *       + K_imp * e
-     *       + W_ext
-     *       - W_des
-     *     )
+     * a_imp =
+     *   task_acceleration_scale *
+     *   M_imp^{-1} *
+     *   (
+     *     D_imp * e_dot
+     *     + K_imp * e
+     *     + W_ext
+     *     - W_des
+     *   )
      */
+
     impedance_acceleration_(ei) =
       task_acceleration_scale_ *
       (
-        impedance_damping_(ei) * operational_velocity_error_(ei) +
-        impedance_stiffness_(ei) * operational_error_(ei) +
+        impedance_damping_(ei) *
+          operational_velocity_error_(ei) +
+        impedance_stiffness_(ei) *
+          operational_error_(ei) +
         external_wrench_used_(ei) -
         desired_interaction_wrench_used_(ei)
       ) / m_i;
@@ -1300,8 +1283,10 @@ bool CartesianRobustImpedanceController::computeCartesianInvDynCommand()
 
   /*
    * Singularity protection:
-   * keep position active, reduce orientation task near singularity.
+   * Keep position active and reduce orientation task
+   * near singularity.
    */
+
   if (orientation_condition_scaling_ && n > 3) {
     double orientation_scale = 1.0;
 
@@ -1313,13 +1298,20 @@ bool CartesianRobustImpedanceController::computeCartesianInvDynCommand()
         (condition_hard_limit_ - condition_soft_limit_);
     }
 
-    orientation_scale = std::clamp(orientation_scale, 0.0, 1.0);
+    orientation_scale = std::clamp(
+      orientation_scale, 0.0, 1.0);
 
     for (std::size_t i = 3; i < n; ++i) {
-      operational_acceleration_ref_(static_cast<Eigen::Index>(i)) *=
-        orientation_scale;
+      operational_acceleration_ref_(
+        static_cast<Eigen::Index>(i)) *= orientation_scale;
     }
   }
+
+  /*
+   * Sliding variable:
+   *
+   * s = e_dot + Lambda * e
+   */
 
   sliding_variable_ =
     operational_velocity_error_ +
@@ -1328,14 +1320,13 @@ bool CartesianRobustImpedanceController::computeCartesianInvDynCommand()
   /*
    * Operational dynamics convention:
    *
-   *   Mx*xdd + Cx + Gx = W_cmd + W_ext
+   * Mx*xdd + Cx + Gx = W_cmd + W_ext
    *
-   * Therefore, when W_ext is a physically applied real/contact wrench:
+   * Therefore:
    *
-   *   W_cmd = Mx*a_imp + Cx + Gx - W_ext
-   *
-   * For our real-test-aligned implementation this should stay enabled.
+   * W_cmd = Mx*a_imp + Cx + Gx - W_ext
    */
+
   nominal_wrench_ =
     Mx_ * operational_acceleration_ref_ +
     Cx_ +
@@ -1345,7 +1336,14 @@ bool CartesianRobustImpedanceController::computeCartesianInvDynCommand()
     nominal_wrench_ -= external_wrench_used_;
   }
 
-  const Eigen::Index task_dim = static_cast<Eigen::Index>(n);
+  /*
+   * Robust wrench:
+   *
+   * W_rob = K1*s + K2*tanh(kappa*s)
+   */
+
+  const Eigen::Index task_dim =
+    static_cast<Eigen::Index>(n);
 
   robust_wrench_.resize(task_dim);
   robust_wrench_.setZero();
@@ -1357,64 +1355,100 @@ bool CartesianRobustImpedanceController::computeCartesianInvDynCommand()
       k1_(i) * s_i +
       k2_(i) * std::tanh(tanh_kappa_ * s_i);
   }
-  
+
+  /*
+   * Total operational-space wrench:
+   *
+   * W_total = W_nom + W_rob
+   */
+
   operational_wrench_ =
     nominal_wrench_ +
     robust_wrench_;
 
+  /*
+   * Joint-space torque command:
+   *
+   * tau = Jx^T * W_total
+   */
+
   tau_ =
     Jx_.transpose() * operational_wrench_;
 
-  // Velocity limiter.
+  // =========================================================
+  // Velocity limiter
+  // =========================================================
+
   applyVelocityLimitTorqueFilter(qdot_, tau_);
 
-  // Effort clamp.
+  // =========================================================
+  // Effort clamp with conditional diagnostics
+  // =========================================================
+
+  bool any_effort_clamped = false;
   std::ostringstream clamp_oss;
-  clamp_oss << "EFFORT CLAMP SUMMARY: ";
 
   for (Eigen::Index i = 0; i < tau_.size(); ++i) {
+
+    // Preserve existing nonfinite torque protection.
     if (!std::isfinite(tau_(i))) {
       tau_(i) = 0.0;
     }
 
+    // Store original effort before saturation.
     const double tau_before_clamp = tau_(i);
 
+    // Use individual joint limits when available.
     const double limit_i =
       joint_effort_limits_.size() == tau_.size()
         ? joint_effort_limits_(i)
         : effort_limit_;
 
+    // Apply effort saturation.
     tau_(i) = std::clamp(
       tau_(i),
       -limit_i,
       limit_i);
 
-    clamp_oss
-      << "[" << i << " "
-      << joint_names_[static_cast<std::size_t>(i)]
-      << " raw=" << tau_before_clamp
-      << " clamped=" << tau_(i)
-      << " limit=" << limit_i
-      << "] ";
+    // Generate diagnostic information only if
+    // this particular joint effort was clamped.
+    if (tau_(i) != tau_before_clamp) {
+
+      any_effort_clamped = true;
+
+      clamp_oss
+        << "[" << i << " "
+        << joint_names_[static_cast<std::size_t>(i)]
+        << " raw=" << tau_before_clamp
+        << " clamped=" << tau_(i)
+        << " limit=" << limit_i
+        << "] ";
+    }
   }
 
-  RCLCPP_INFO_THROTTLE(
-    get_node()->get_logger(),
-    *get_node()->get_clock(),
-    1000,
-    "%s",
-    clamp_oss.str().c_str());
+  // Print only when at least one joint effort was clamped.
+  // Throttle warnings to avoid flooding the terminal.
+  if (any_effort_clamped) {
+    RCLCPP_WARN_THROTTLE(
+      get_node()->get_logger(),
+      *get_node()->get_clock(),
+      1000,
+      "EFFORT CLAMP SUMMARY: %s",
+      clamp_oss.str().c_str());
+  }
 
   tau_task_ = tau_;
 
-  /*
-   * Keep old force/moment debug topics compatible.
-   */
+  // =========================================================
+  // Force and moment debug topics
+  // =========================================================
+
   force_cmd_.setZero();
   moment_cmd_.setZero();
 
   const Eigen::Index force_size =
-    std::min<Eigen::Index>(3, operational_wrench_.size());
+    std::min<Eigen::Index>(
+      3, operational_wrench_.size());
 
   for (Eigen::Index i = 0; i < force_size; ++i) {
     force_cmd_(i) = operational_wrench_(i);
@@ -1422,7 +1456,8 @@ bool CartesianRobustImpedanceController::computeCartesianInvDynCommand()
 
   if (operational_wrench_.size() > 3) {
     const Eigen::Index moment_size =
-      std::min<Eigen::Index>(3, operational_wrench_.size() - 3);
+      std::min<Eigen::Index>(
+        3, operational_wrench_.size() - 3);
 
     for (Eigen::Index i = 0; i < moment_size; ++i) {
       moment_cmd_(i) = operational_wrench_(3 + i);
@@ -1430,10 +1465,14 @@ bool CartesianRobustImpedanceController::computeCartesianInvDynCommand()
   }
 
   /*
-   * Optional: compute joint gravity only for the old gravity_torque debug topic.
+   * Compute joint gravity only for the existing
+   * gravity_torque debug topic.
+   *
    * This is not used separately in the commanded torque.
    */
-  (void)dynamics_adapter_.computeGravity(q_, qdot_, gravity_);
+
+  (void)dynamics_adapter_.computeGravity(
+    q_, qdot_, gravity_);
 
   q_error_debug_.setZero();
   qdot_error_debug_.setZero();

@@ -236,6 +236,7 @@ CartesianRobustAdaptiveInvDynController::on_init()
     auto_declare<std::vector<double>>("xdot_des", std::vector<double>{});
     auto_declare<std::vector<double>>("orientation_des", std::vector<double>{});
 
+    auto_declare<double>("reference_timeout_s", 0.25);
     auto_declare<bool>("hold_initial_position", true);
     auto_declare<bool>("publish_error_state", true);
     auto_declare<bool>("publish_desired_state", true);
@@ -333,6 +334,20 @@ CartesianRobustAdaptiveInvDynController::on_configure(
   (void)previous_state;
 
   try {
+    {
+      std::lock_guard<std::mutex> lock(reference_mutex_);
+      reference_accepting_ = false;
+      reference_pending_ = false;
+      latest_trajectory_stamp_ns_ = 0;
+    }
+    reference_timeout_s_ = get_node()->get_parameter("reference_timeout_s").as_double();
+    if (!std::isfinite(reference_timeout_s_) || reference_timeout_s_ < 0.1 ||
+        reference_timeout_s_ > 2.0)
+    {
+      RCLCPP_ERROR(get_node()->get_logger(), "reference_timeout_s must be 0.1..2.0 s");
+      return controller_interface::CallbackReturn::ERROR;
+    }
+
     joint_names_ =
       get_node()->get_parameter("joints").as_string_array();
 
@@ -624,14 +639,36 @@ CartesianRobustAdaptiveInvDynController::on_configure(
       }
     }
 
+    if (!xdot_des_eig_.isZero(1.e-12)) {
+      RCLCPP_WARN(get_node()->get_logger(),
+        "Ignoring nonzero YAML xdot_des: use the streamed trajectory interface.");
+    }
+    configured_reference_ = CartesianReference{};
+    configured_reference_.position = x_des_eig_;
+    configured_reference_.orientation = R_des_;
+
+    // Commands are separated from the desired-state telemetry topic.
     desired_cartesian_sub_ =
       get_node()->create_subscription<geometry_msgs::msg::PoseStamped>(
-        "~/desired_cartesian_state",
-        rclcpp::SystemDefaultsQoS(),
-        std::bind(
-          &CartesianRobustAdaptiveInvDynController::desiredCartesianCallback,
-          this,
-          std::placeholders::_1));
+        "~/desired_cartesian_pose", rclcpp::QoS(1).reliable().durability_volatile(),
+        std::bind(&CartesianRobustAdaptiveInvDynController::desiredCartesianCallback,
+          this, std::placeholders::_1));
+
+    trajectory_sub_ =
+      get_node()->create_subscription<trajectory_msgs::msg::MultiDOFJointTrajectory>(
+        "~/desired_cartesian_trajectory", rclcpp::QoS(1).best_effort().durability_volatile(),
+        std::bind(&CartesianRobustAdaptiveInvDynController::trajectoryCallback,
+          this, std::placeholders::_1));
+
+    reference_echo_pub_ =
+      get_node()->create_publisher<trajectory_msgs::msg::MultiDOFJointTrajectory>(
+        "~/applied_cartesian_setpoint", rclcpp::QoS(1).best_effort().durability_volatile());
+    reference_echo_msg_.header.frame_id = fixed_frame_;
+    reference_echo_msg_.joint_names = {"tcp"};
+    reference_echo_msg_.points.resize(1);
+    reference_echo_msg_.points[0].transforms.resize(1);
+    reference_echo_msg_.points[0].velocities.resize(1);
+    reference_echo_msg_.points[0].accelerations.resize(1);
 
     desired_cartesian_pub_ =
       get_node()->create_publisher<geometry_msgs::msg::PoseStamped>(
@@ -812,6 +849,16 @@ CartesianRobustAdaptiveInvDynController::on_activate(
     return controller_interface::CallbackReturn::ERROR;
   }
 
+  x_des_eig_ = configured_reference_.position;
+  R_des_ = configured_reference_.orientation;
+  xdot_des_eig_.setZero();
+  omega_des_.setZero();
+  xddot_des_eig_.setZero();
+  omega_dot_des_.setZero();
+  trajectory_active_ = false;
+  applied_trajectory_stamp_ns_ = 0;
+  last_reference_echo_ns_ = -1;
+
   if (hold_initial_position_ && x_des_.empty()) {
     x_des_eig_ = x_;
     xdot_des_eig_.setZero();
@@ -846,6 +893,27 @@ CartesianRobustAdaptiveInvDynController::on_activate(
       joint_names_[i].c_str());
   }
 
+  {
+    std::lock_guard<std::mutex> lock(reference_mutex_);
+    reference_pending_ = false;
+    latest_trajectory_stamp_ns_ = 0;
+    reference_accepting_ = true;
+  }
+  return controller_interface::CallbackReturn::SUCCESS;
+}
+
+controller_interface::CallbackReturn
+CartesianRobustAdaptiveInvDynController::on_deactivate(
+  const rclcpp_lifecycle::State & previous_state)
+{
+  (void)previous_state;
+  {
+    std::lock_guard<std::mutex> lock(reference_mutex_);
+    reference_accepting_ = false;
+    reference_pending_ = false;
+    latest_trajectory_stamp_ns_ = 0;
+  }
+  trajectory_active_ = false;
   return controller_interface::CallbackReturn::SUCCESS;
 }
 
@@ -858,9 +926,8 @@ CartesianRobustAdaptiveInvDynController::update(
   const rclcpp::Time & time,
   const rclcpp::Duration & period)
 {
-  (void)time;
-
   update_period_sec_ = period.seconds();
+  applyPendingReference(time);
 
   if (!readStateInterfaces()) {
     return controller_interface::return_type::ERROR;
@@ -880,6 +947,7 @@ CartesianRobustAdaptiveInvDynController::update(
 
   if (publish_desired_state_) {
     publishDesiredCartesianState();
+    publishAppliedReference(time);
   }
 
   if (publish_current_state_) {
@@ -921,36 +989,179 @@ void CartesianRobustAdaptiveInvDynController::desiredCartesianCallback(
 bool CartesianRobustAdaptiveInvDynController::acceptDesiredCartesianState(
   const geometry_msgs::msg::PoseStamped & msg)
 {
+  if (msg.header.frame_id != fixed_frame_) {
+    return false;
+  }
+
+  CartesianReference next;  // stationary reference: all derivatives are zero
   const auto & p = msg.pose.position;
   const auto & q = msg.pose.orientation;
-
-  if (!std::isfinite(p.x) ||
-      !std::isfinite(p.y) ||
-      !std::isfinite(p.z) ||
-      !std::isfinite(q.x) ||
-      !std::isfinite(q.y) ||
-      !std::isfinite(q.z) ||
-      !std::isfinite(q.w))
+  next.position << p.x, p.y, p.z;
+  Eigen::Quaterniond rotation(q.w, q.x, q.y, q.z);
+  const double norm = rotation.norm();
+  if (!next.position.allFinite() || !rotation.coeffs().allFinite() ||
+      !std::isfinite(norm) || norm < 1.e-9)
   {
     return false;
   }
+  rotation.normalize();
+  next.orientation = rotation.toRotationMatrix();
+  return enqueueReference(next);
+}
 
-  Eigen::Quaterniond q_des(q.w, q.x, q.y, q.z);
+void CartesianRobustAdaptiveInvDynController::trajectoryCallback(
+  const trajectory_msgs::msg::MultiDOFJointTrajectory::SharedPtr msg)
+{
+  const auto reject = [this]() {
+    RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(),
+      1000, "Rejected Cartesian trajectory setpoint (shape/frame/time/value).");
+  };
+  if (!msg || msg->header.frame_id != fixed_frame_ ||
+      msg->joint_names.size() != 1 || msg->joint_names[0] != "tcp" ||
+      msg->points.size() != 1)
+  {
+    reject();
+    return;
+  }
+  const auto & point = msg->points[0];
+  if (point.transforms.size() != 1 || point.velocities.size() != 1 ||
+      point.accelerations.size() != 1 || point.time_from_start.sec != 0 ||
+      point.time_from_start.nanosec != 0)
+  {
+    reject();
+    return;
+  }
+  const auto & tf = point.transforms[0];
+  const auto & vel = point.velocities[0];
+  const auto & acc = point.accelerations[0];
+  CartesianReference next;
+  next.position << tf.translation.x, tf.translation.y, tf.translation.z;
+  next.velocity << vel.linear.x, vel.linear.y, vel.linear.z;
+  next.omega << vel.angular.x, vel.angular.y, vel.angular.z;
+  next.acceleration << acc.linear.x, acc.linear.y, acc.linear.z;
+  next.angular_acceleration << acc.angular.x, acc.angular.y, acc.angular.z;
 
-  if (q_des.norm() < 1.0e-9) {
+  Eigen::Quaterniond rotation(tf.rotation.w, tf.rotation.x,
+    tf.rotation.y, tf.rotation.z);
+  const double norm = rotation.norm();
+  if (!next.position.allFinite() || !next.velocity.allFinite() ||
+      !next.omega.allFinite() || !next.acceleration.allFinite() ||
+      !next.angular_acceleration.allFinite() || !rotation.coeffs().allFinite() ||
+      !std::isfinite(norm) || norm < 1.e-9 ||
+      msg->header.stamp.sec < 0 || msg->header.stamp.nanosec >= 1000000000U)
+  {
+    reject();
+    return;
+  }
+  rotation.normalize();
+  next.orientation = rotation.toRotationMatrix();
+  next.stamp_ns = static_cast<std::int64_t>(msg->header.stamp.sec) * 1000000000LL +
+    msg->header.stamp.nanosec;
+  next.trajectory = true;
+  if (!enqueueReference(next)) {
+    reject();
+  }
+}
+
+bool CartesianRobustAdaptiveInvDynController::enqueueReference(
+  const CartesianReference & reference)
+{
+  // Lock only in the non-update callback. The update thread never waits for it.
+  std::lock_guard<std::mutex> lock(reference_mutex_);
+  if (!reference_accepting_) {
     return false;
   }
-
-  q_des.normalize();
-
-  x_des_eig_ << p.x, p.y, p.z;
-  R_des_ = q_des.toRotationMatrix();
-
-  xdot_des_eig_.setZero();
-  omega_des_.setZero();
-
+  const auto now_ns = get_node()->now().nanoseconds();
+  const auto timeout_ns = static_cast<std::int64_t>(reference_timeout_s_ * 1.e9);
+  if (reference.trajectory) {
+    if (reference.stamp_ns <= latest_trajectory_stamp_ns_ ||
+        reference.stamp_ns > now_ns + 50000000LL ||
+        now_ns - reference.stamp_ns > timeout_ns)
+    {
+      return false;
+    }
+    latest_trajectory_stamp_ns_ = reference.stamp_ns;
+  } else if (latest_trajectory_stamp_ns_ > 0 &&
+      now_ns - latest_trajectory_stamp_ns_ <= timeout_ns)
+  {
+    // Do not allow pose-only commands to interrupt a fresh trajectory stream.
+    return false;
+  }
+  pending_reference_ = reference;
+  reference_pending_ = true;
   return true;
 }
+
+void CartesianRobustAdaptiveInvDynController::applyPendingReference(
+  const rclcpp::Time & time)
+{
+  const auto now_ns = time.nanoseconds();
+  const auto timeout_ns = static_cast<std::int64_t>(reference_timeout_s_ * 1.e9);
+  {
+    std::unique_lock<std::mutex> lock(reference_mutex_, std::try_to_lock);
+    if (lock.owns_lock() && reference_pending_) {
+      const auto & r = pending_reference_;
+      reference_pending_ = false;
+      // Recheck age on consumption: a delayed pair must not move the target.
+      if (!r.trajectory || (r.stamp_ns <= now_ns + 50000000LL &&
+          now_ns - r.stamp_ns <= timeout_ns))
+      {
+        x_des_eig_ = r.position;
+        R_des_ = r.orientation;
+        xdot_des_eig_ = r.velocity;
+        omega_des_ = r.omega;
+        xddot_des_eig_ = r.acceleration;
+        omega_dot_des_ = r.angular_acceleration;
+        trajectory_active_ = r.trajectory;
+        applied_trajectory_stamp_ns_ = r.stamp_ns;
+      }
+    }
+  }
+  if (trajectory_active_ &&
+      (now_ns - applied_trajectory_stamp_ns_ > timeout_ns ||
+       applied_trajectory_stamp_ns_ > now_ns + 50000000LL))
+  {
+    // Freeze the last applied pose and remove all feedforward. Not an E-stop.
+    xdot_des_eig_.setZero();
+    omega_des_.setZero();
+    xddot_des_eig_.setZero();
+    omega_dot_des_.setZero();
+    trajectory_active_ = false;
+    RCLCPP_WARN(get_node()->get_logger(),
+      "Cartesian trajectory stream expired; holding last reference pose.");
+  }
+}
+
+void CartesianRobustAdaptiveInvDynController::publishAppliedReference(
+  const rclcpp::Time & time)
+{
+  // Limit additional telemetry to 50 Hz of controller time.
+  const auto ns = time.nanoseconds();
+  if (last_reference_echo_ns_ >= 0 && ns >= last_reference_echo_ns_ &&
+      ns - last_reference_echo_ns_ < 20000000LL)
+  {
+    return;
+  }
+  last_reference_echo_ns_ = ns;
+  auto & m = reference_echo_msg_;
+  m.header.stamp = time;
+  auto & pt = m.points[0];
+  auto put = [](auto & out, const Eigen::Vector3d & v) {
+    out.x = v.x(); out.y = v.y(); out.z = v.z();
+  };
+  put(pt.transforms[0].translation, x_des_eig_);
+  Eigen::Quaterniond orientation(R_des_);
+  pt.transforms[0].rotation.x = orientation.x();
+  pt.transforms[0].rotation.y = orientation.y();
+  pt.transforms[0].rotation.z = orientation.z();
+  pt.transforms[0].rotation.w = orientation.w();
+  put(pt.velocities[0].linear, xdot_des_eig_);
+  put(pt.velocities[0].angular, omega_des_);
+  put(pt.accelerations[0].linear, xddot_des_eig_);
+  put(pt.accelerations[0].angular, omega_dot_des_);
+  reference_echo_pub_->publish(m);
+}
+
 
 // ============================================================================
 // 7. State reading and kinematics
@@ -1151,11 +1362,13 @@ bool CartesianRobustAdaptiveInvDynController::computeCartesianInvDynCommand()
       scale_i *= orientation_scale;
     }
 
-    // Reference operational acceleration:
-    // a_ref_i = scale * (Kp_i * e_i + Kd_i * e_dot_i).
-    // This is the commanded task-space acceleration used by inverse dynamics.
+    // Desired acceleration feedforward is not attenuated by the PD scale.
+    // Orientation conditioning, if enabled, scales the complete angular
+    // acceleration reference. Three-DOF translation remains unscaled.
+    const double ff_i = i < 3 ? xddot_des_eig_(i) :
+      orientation_scale * omega_dot_des_(i - 3);
     operational_acceleration_ref_(static_cast<Eigen::Index>(i)) =
-      scale_i *
+      ff_i + scale_i *
       (
         kp_i * operational_error_(static_cast<Eigen::Index>(i)) +
         kd_i * operational_velocity_error_(static_cast<Eigen::Index>(i))

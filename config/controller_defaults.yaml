@@ -149,8 +149,8 @@ controllers:
     # These gains generate the nominal reference acceleration used by the
     # operational-space inverse dynamics term.
     # ---------------------------------------------------------------------------
-    kp_position: [200.0, 200.0, 200.0]
-    kd_position: [30.0, 30.0, 30.0]
+    kp_position: [300.0, 300.0, 300.0]
+    kd_position: [40.0, 40.0, 40.0]
 
     # Orientation disabled at first, even for 6-DoF tests.
     # This lets us validate translational tracking before adding rotational action.
@@ -176,15 +176,15 @@ controllers:
     # K1 gives linear damping/stabilization on the sliding variable.
     # K2 gives bounded robust compensation using tanh as a smooth sign function.
     # ---------------------------------------------------------------------------
-    k1_position: [50.0, 50.0, 50.0]
+    k1_position: [5.0, 5.0, 5.0]
     k1_orientation: [0.0, 0.0, 0.0]
 
-    k2_position: [50.0, 50.0, 50.0]
+    k2_position: [5.0, 5.0, 5.0]
     k2_orientation: [0.0, 0.0, 0.0]
 
     # Smoothness of tanh(kappa*s).
     # Higher values approach sign(s), but may become more aggressive.
-    tanh_kappa: 25.0
+    tanh_kappa: 1.0
 
     # ---------------------------------------------------------------------------
     # Adaptive robust uncertainty-bound term:
@@ -428,7 +428,7 @@ controllers:
     #   D_critical = 2 * sqrt(M_imp * K_imp)
     #
     # Entries: [Dx, Dy, Dz]
-    impedance_damping_position: [80.0, 80.0, 80.0]
+    impedance_damping_position: [120.0, 120.0, 120.0]
 
 
     # Virtual Cartesian stiffness [N/m].
@@ -457,7 +457,7 @@ controllers:
     # regularization, model errors and actuator saturation.
     #
     # Entries: [Kx, Ky, Kz]
-    impedance_stiffness_position: [1200.0, 1200.0, 1200.0]
+    impedance_stiffness_position: [1600.0, 1600.0, 1600.0]
 
 
     # =========================================================================
@@ -621,7 +621,7 @@ controllers:
     #   - Weaker correction against disturbances.
     #
     # Zero disables the linear robust term.
-    k1_position: [0.0, 0.0, 0.0]
+    k1_position: [20.0, 20.0, 20.0]
 
 
     # Linear rotational sliding gain [N*m*s/rad].
@@ -654,7 +654,7 @@ controllers:
     # is bounded by +/- K2.
     #
     # Zero disables the nonlinear robust term.
-    k2_position: [0.0, 0.0, 0.0]
+    k2_position: [5.0, 5.0, 5.0]
 
 
     # Nonlinear rotational robust gain [N*m].

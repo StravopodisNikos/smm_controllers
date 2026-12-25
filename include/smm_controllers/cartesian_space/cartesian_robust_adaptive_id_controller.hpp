@@ -1,6 +1,8 @@
 #pragma once
 
 #include <string>
+#include <cstdint>
+#include <mutex>
 #include <vector>
 
 #include <Eigen/Dense>
@@ -10,6 +12,7 @@
 #include "rclcpp_lifecycle/state.hpp"
 
 #include "geometry_msgs/msg/pose_stamped.hpp"
+#include "trajectory_msgs/msg/multi_dof_joint_trajectory.hpp"
 #include "geometry_msgs/msg/vector3_stamped.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
 #include "std_msgs/msg/float64.hpp"
@@ -78,6 +81,9 @@ public:
 
   controller_interface::CallbackReturn
   on_activate(const rclcpp_lifecycle::State & previous_state) override;
+
+  controller_interface::CallbackReturn
+  on_deactivate(const rclcpp_lifecycle::State & previous_state) override;
 
   controller_interface::return_type
   update(
@@ -480,6 +486,44 @@ private:
   // ==========================================================================
   // 13. Reference handling
   // ==========================================================================
+
+  // Pose commands and trajectory samples share a single pending reference.
+  // Subscription callbacks never write the update-loop Eigen state directly.
+  struct CartesianReference
+  {
+    Eigen::Vector3d position{Eigen::Vector3d::Zero()};
+    Eigen::Matrix3d orientation{Eigen::Matrix3d::Identity()};
+    Eigen::Vector3d velocity{Eigen::Vector3d::Zero()};
+    Eigen::Vector3d omega{Eigen::Vector3d::Zero()};
+    Eigen::Vector3d acceleration{Eigen::Vector3d::Zero()};
+    Eigen::Vector3d angular_acceleration{Eigen::Vector3d::Zero()};
+    std::int64_t stamp_ns{0};
+    bool trajectory{false};
+  };
+  std::mutex reference_mutex_;
+  CartesianReference pending_reference_;
+  CartesianReference configured_reference_;
+  bool reference_pending_{false};      // guarded by reference_mutex_
+  bool reference_accepting_{false};   // guarded by reference_mutex_
+  std::int64_t latest_trajectory_stamp_ns_{0};  // guarded by mutex
+  bool trajectory_active_{false};     // update/lifecycle thread only
+  std::int64_t applied_trajectory_stamp_ns_{0};
+  std::int64_t last_reference_echo_ns_{-1};
+  double reference_timeout_s_{0.25};
+  Eigen::Vector3d xddot_des_eig_{Eigen::Vector3d::Zero()};
+  Eigen::Vector3d omega_dot_des_{Eigen::Vector3d::Zero()};
+
+  rclcpp::Subscription<trajectory_msgs::msg::MultiDOFJointTrajectory>::SharedPtr
+    trajectory_sub_;
+  rclcpp::Publisher<trajectory_msgs::msg::MultiDOFJointTrajectory>::SharedPtr
+    reference_echo_pub_;
+  trajectory_msgs::msg::MultiDOFJointTrajectory reference_echo_msg_;
+
+  void trajectoryCallback(
+    const trajectory_msgs::msg::MultiDOFJointTrajectory::SharedPtr msg);
+  bool enqueueReference(const CartesianReference & reference);
+  void applyPendingReference(const rclcpp::Time & time);
+  void publishAppliedReference(const rclcpp::Time & time);
 
   void desiredCartesianCallback(
     const geometry_msgs::msg::PoseStamped::SharedPtr msg);
