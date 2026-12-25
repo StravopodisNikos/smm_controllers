@@ -427,7 +427,7 @@ ros2 launch smm_gazebo_sim smm_massage_anatomy.launch.py \
 
 This example requests offline preparation only rather than spawning and executing the task. Use the detailed guide to select a feasible task placement, verify the prepared model and enable execution once screening and startup checks pass.
 
-**Full implementation and execution guide: [RIC-R6 — SMM compliant massage task](https://github.com/StravopodisNikos/smm_gazebo_sim/blob/ros2/tasks/doc/ric_r6/README.md).**
+**Full implementation and execution guide: [RIC-R6 — SMM compliant massage task](https://github.com/StravopodisNikos/smm_gazebo_sim/tree/master/tasks/doc/ric/README.md).**
 
 ### 5. Robust Adaptive Controller (RAC)
 
