@@ -518,7 +518,7 @@ python3 cartesian_rectangle_benchmark.py \
 
 The example is preflight-only. After successful screening and verification of stable live state, repeat with `--execute` to run the task. Replan whenever the anatomy, task geometry, world or starting configuration changes.
 
-**Full implementation and execution guide: [RAC — Robust adaptive Cartesian inverse dynamics](https://github.com/StravopodisNikos/smm_gazebo_sim/blob/ros2/tasks/doc/rac/README.md).**
+**Full implementation and execution guide: [RAC — Robust adaptive Cartesian inverse dynamics](https://github.com/StravopodisNikos/smm_gazebo_sim/tree/master/tasks/doc/rac/README.md).**
 
 ---
 
