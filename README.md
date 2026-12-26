@@ -15,7 +15,7 @@ The research objective is to develop and evaluate controllers that maintain reli
 | Joint PD Effort Controller | Joint | `joint_pd_effort` | Implemented | [Joint PD Effort](#1-joint-pd-effort-controller) |
 | Joint PD + Gravity Controller | Joint | `pd_gravity` | Implemented | [PD + Gravity](#2-joint-pd--gravity-controller) |
 | Inverse-Dynamics Joint-Space Controller | Joint | `joint_inverse_dynamics` | Implemented | [Joint Inverse Dynamics](#3-inverse-dynamics-joint-space-controller) |
-| Robust Impedance Controller (RIC-R6) | Cartesian | `cartesian_robust_impedance` | Implemented; compliant-contact simulation tested | [RIC task guide](https://github.com/StravopodisNikos/smm_gazebo_sim/blob/ros2/tasks/doc/ric_r6/README.md) |
+| Robust Impedance Controller (RIC) | Cartesian | `cartesian_robust_impedance` | Implemented; compliant-contact simulation tested | [RIC task guide](https://github.com/StravopodisNikos/smm_gazebo_sim/blob/ros2/tasks/doc/ric/README.md) |
 | Robust Adaptive Controller (RAC) | Cartesian | `cartesian_robust_adaptive_inv_dyn` | Implemented; free-motion simulation tested, including adaptive trajectory mode | [RAC task guide](https://github.com/StravopodisNikos/smm_gazebo_sim/blob/ros2/tasks/doc/rac/README.md) |
 
 RIC and RAC have completed the current simulation implementation and validation milestones. Validation has been performed on selected synthesized 3-DOF anatomies. These results do not imply hardware validation, guaranteed performance for all anatomies, or certification for human-contact tasks.
@@ -372,7 +372,7 @@ ros2 run smm_controllers send_joint_trajectory.py \
   --publish-count 1
 ```
 
-### 4. Robust Impedance Controller (RIC-R6)
+### 4. Robust Impedance Controller (RIC)
 
 **Status:** Implemented and tested in Gazebo using compliant-contact experiments on selected 3-DOF SMM anatomies.
 
@@ -394,7 +394,7 @@ Main implementation features:
 
 #### Compliant massage benchmark
 
-The RIC-R6 workflow demonstrates tangential Cartesian tracking while regulating the contact-normal force against a simplified compliant ellipsoidal surface.
+The RIC workflow demonstrates tangential Cartesian tracking while regulating the contact-normal force against a simplified compliant ellipsoidal surface.
 
 The benchmark includes:
 
@@ -427,7 +427,7 @@ ros2 launch smm_gazebo_sim smm_massage_anatomy.launch.py \
 
 This example requests offline preparation only rather than spawning and executing the task. Use the detailed guide to select a feasible task placement, verify the prepared model and enable execution once screening and startup checks pass.
 
-**Full implementation and execution guide: [RIC-R6 — SMM compliant massage task](https://github.com/StravopodisNikos/smm_gazebo_sim/tree/master/tasks/doc/ric/README.md).**
+**Full implementation and execution guide: [RIC — SMM compliant massage task](https://github.com/StravopodisNikos/smm_gazebo_sim/tree/master/tasks/doc/ric/README.md).**
 
 ### 5. Robust Adaptive Controller (RAC)
 
@@ -556,7 +556,7 @@ ros2 topic echo /smm_cartesian_controller/adaptive_rho --once
 
 Detailed task implementation guides are maintained in the simulation repository so the instructions remain alongside the corresponding launch files, worlds and benchmark scripts.
 
-- [RIC-R6 compliant massage task — README](https://github.com/StravopodisNikos/smm_gazebo_sim/blob/ros2/tasks/doc/ric_r6/README.md)
+- [RIC compliant massage task — README](https://github.com/StravopodisNikos/smm_gazebo_sim/blob/ros2/tasks/doc/ric/README.md)
 - [RAC free-motion benchmark — README](https://github.com/StravopodisNikos/smm_gazebo_sim/blob/ros2/tasks/doc/rac/README.md)
 
 Mathematical formulations and detailed ROS 2 software architecture reports are maintained separately in the SMM technical reports project.
