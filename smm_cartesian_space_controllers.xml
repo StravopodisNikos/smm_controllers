@@ -32,11 +32,12 @@
   </description>
 </class>
 <class
-  name="smm_controllers/CartesianRobustAdaptiveInvDynController"
-  type="smm_controllers::CartesianRobustAdaptiveInvDynController"
+  name="smm_controllers/CartesianRobustInvDynStarController"
+  type="smm_controllers::CartesianRobustInvDynStarController"
   base_class_type="controller_interface::ControllerInterface">
   <description>
-    Robust adaptive operational-space inverse dynamics Cartesian pose controller for SMMs.
+    Robust inverse dynamics operational space controller
+    with online adaptive robust gain tuning (RIDOSC*).
   </description>
 </class>
 <class

@@ -61,11 +61,11 @@ namespace smm_controllers
  * - Orientation terms can be disabled by setting the orientation gains,
  *   robust gains, and adaptive gains to zero.
  */
-class CartesianRobustAdaptiveInvDynController
+class CartesianRobustInvDynStarController
 : public controller_interface::ControllerInterface
 {
 public:
-  CartesianRobustAdaptiveInvDynController();
+  CartesianRobustInvDynStarController();
 
   controller_interface::InterfaceConfiguration
   command_interface_configuration() const override;

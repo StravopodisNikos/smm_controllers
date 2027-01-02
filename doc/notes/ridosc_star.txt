@@ -1,0 +1,140 @@
+RIDOSC* — Adaptive robust gain tuning
+============================================================================
+
+PARAMETER MEANING
+
+lambda_position / lambda_orientation:
+    Sliding/filter gains. Determine the contribution of the position
+    and orientation errors to the sliding variable.
+
+k1_position / k1_orientation:
+    Linear robust feedback gains. Provide stabilization and damping
+    of the sliding variable.
+
+k2_position / k2_orientation:
+    Fixed nonlinear robust feedback gains. Provide additional
+    compensation against bounded uncertainties.
+
+tanh_kappa:
+    Controls the smoothness of the nonlinear robust action.
+    Larger values approximate the sign function more closely.
+
+adaptive_gain_position / adaptive_gain_orientation:
+    Adaptation rates. Larger values increase the growth rate of
+    the adaptive robust gains when the sliding error exceeds
+    the dead zone.
+
+adaptive_leakage_position / adaptive_leakage_orientation:
+    Leakage coefficients. Gradually reduce accumulated adaptive
+    gains when the adaptation drive becomes sufficiently small.
+
+adaptive_deadzone:
+    Threshold below which no positive adaptive gain growth occurs.
+    Leakage remains active.
+
+adaptive_rho_initial_position / adaptive_rho_initial_orientation:
+    Initial adaptive robust gain values.
+
+adaptive_rho_min_position / adaptive_rho_min_orientation:
+    Lower bounds of the adaptive robust gains.
+
+adaptive_rho_max_position / adaptive_rho_max_orientation:
+    Upper bounds of the adaptive robust gains.
+
+adaptive_enabled:
+    Enables or disables the adaptive robust gain contribution.
+
+
+============================================================================
+ADAPTIVE MECHANISM
+============================================================================
+
+For each controlled task-space component i:
+
+s_i = e_dot_i + lambda_i * e_i
+
+rho_dot_i =
+    gamma_i * max(abs(s_i) - deadzone, 0)
+    - sigma_i * rho_i
+
+The integrated gain is projected within its configured bounds.
+
+F_ad_i = rho_i * tanh(tanh_kappa * s_i)
+
+The dead zone regulates adaptive gain growth.
+It does not directly disable the adaptive wrench.
+
+The adaptive wrench is computed independently of whether a new
+adaptive gain integration step is permitted.
+
+
+============================================================================
+ADAPTIVE GAIN TUNING
+============================================================================
+
+Factors that generally increase adaptive compensation:
+
+Increase:
+    adaptive_gain_position
+    adaptive_rho_max_position
+    adaptive_rho_initial_position
+
+Reduce:
+    adaptive_leakage_position
+    adaptive_deadzone
+
+These adjustments are not independent stability guarantees.
+Evaluate tracking, torque variations and actuator limits together.
+
+
+============================================================================
+GAZEBO LAUNCH EXAMPLE
+============================================================================
+
+ros2 launch smm_gazebo_sim spawn_smm_gazebo_control_with_rviz.launch.py \
+  controller_type:=cartesian_robust_inv_dyn_star \
+  run_synthesis:=true \
+  data_dir:="$HOME/ros2_ws/src/smm_class_pkgs/smm_data/synthesis/yaml" \
+  xacro_path:=urdf/3dof/smm_structure_anatomy_assembly_3dof.xacro \
+  start_ellipsoid_viz:=true \
+  show_kinematic_trans_ellipsoid:=true \
+  start_rqt_plot:=false
+
+Select and verify the actual anatomy, initial configuration,
+world and controller defaults before executing a motion task.
+
+
+============================================================================
+EXAMPLE SETTINGS — WEAK ADAPTATION
+============================================================================
+
+adaptive_enabled: true
+
+adaptive_gain_position: [10.0, 10.0, 10.0]
+adaptive_gain_orientation: [0.0, 0.0, 0.0]
+
+adaptive_leakage_position: [1.0, 1.0, 1.0]
+adaptive_leakage_orientation: [0.0, 0.0, 0.0]
+
+adaptive_rho_initial_position: [0.0, 0.0, 0.0]
+adaptive_rho_initial_orientation: [0.0, 0.0, 0.0]
+
+adaptive_rho_min_position: [0.0, 0.0, 0.0]
+adaptive_rho_min_orientation: [0.0, 0.0, 0.0]
+
+adaptive_rho_max_position: [10.0, 10.0, 10.0]
+adaptive_rho_max_orientation: [0.0, 0.0, 0.0]
+
+adaptive_deadzone: 0.002
+
+These are illustrative tuning settings, not a universally
+validated parameter set for all SMM anatomies.
+
+During large sliding errors:
+    rho may increase, depending on adaptation drive and leakage.
+
+Near the goal:
+    The adaptive wrench decreases as the sliding variable approaches zero.
+
+After settling:
+    Leakage gradually reduces rho toward its configured lower bound.

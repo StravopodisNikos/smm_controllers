@@ -136,7 +136,7 @@ controllers:
     velocity_soft_margin: 0.25
     velocity_brake_gain: 15.0
     joint_velocity_limits: [4.0841]
-  cartesian_robust_adaptive_inv_dyn:
+  cartesian_robust_inv_dyn_star:
     # ---------------------------------------------------------------------------
     # Operational acceleration reference:
     #

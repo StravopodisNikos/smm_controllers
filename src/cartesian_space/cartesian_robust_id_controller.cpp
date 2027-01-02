@@ -573,7 +573,7 @@ controller_interface::CallbackReturn CartesianRobustInvDynController::on_configu
     configured_reference_.position = x_des_eig_;
     configured_reference_.orientation = R_des_;
 
-    // Same command/telemetry split as RAC.
+    // Same command/telemetry split as RIDOSC*.
     desired_cartesian_sub_ =
         get_node()->create_subscription<geometry_msgs::msg::PoseStamped>(
             "~/desired_cartesian_pose", rclcpp::QoS(1).reliable().durability_volatile(),
@@ -684,7 +684,7 @@ controller_interface::CallbackReturn CartesianRobustInvDynController::on_configu
             "~/jacobian_column_norms",
             rclcpp::SystemDefaultsQoS());
 
-        // Common task-space diagnostics; identical message layout to RAC.
+        // Common task-space diagnostics; identical message layout to RIDOSC*.
         const std::vector<std::string> components{"x", "y", "z", "rx", "ry", "rz"};
         const auto init_debug = [&](auto & pub, auto & msg, const char * topic) {
             pub = get_node()->create_publisher<sensor_msgs::msg::JointState>(
@@ -1228,7 +1228,7 @@ bool CartesianRobustInvDynController::computeCartesianInvDynCommand()
    * DOF >= 5: orientation y
    * DOF >= 6: orientation z
    *
-   * This matches extractSquareOperationalJacobian(), which uses
+   * This matches extactSquareOperationalJacobian(), which uses
    * Jop_full.topRows(dof).
    */
 
@@ -1346,7 +1346,7 @@ bool CartesianRobustInvDynController::computeCartesianInvDynCommand()
     if (!tau_.allFinite()) {
       return false;
     }
-    // Same telemetry definitions as RAC; neither is added again to tau_.
+    // Same telemetry definitions as RIDOSC*; neither is added again to tau_.
     tau_task_ = tau_;
     gravity_ = Jx_.transpose() * Gx_;
     if (!gravity_.allFinite() || joint_effort_limits_.size() != tau_.size() ||

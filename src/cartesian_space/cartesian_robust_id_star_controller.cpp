@@ -1,4 +1,4 @@
-#include "smm_controllers/cartesian_space/cartesian_robust_adaptive_id_controller.hpp"
+#include "smm_controllers/cartesian_space/cartesian_robust_id_star_controller.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -162,11 +162,11 @@ namespace smm_controllers
 // 1. Lifecycle construction and interface declarations
 // ============================================================================
 
-CartesianRobustAdaptiveInvDynController::
-CartesianRobustAdaptiveInvDynController() = default;
+CartesianRobustInvDynStarController::
+CartesianRobustInvDynStarController() = default;
 
 controller_interface::InterfaceConfiguration
-CartesianRobustAdaptiveInvDynController::command_interface_configuration() const
+CartesianRobustInvDynStarController::command_interface_configuration() const
 {
   std::vector<std::string> names = joint_names_;
 
@@ -192,7 +192,7 @@ CartesianRobustAdaptiveInvDynController::command_interface_configuration() const
 }
 
 controller_interface::InterfaceConfiguration
-CartesianRobustAdaptiveInvDynController::state_interface_configuration() const
+CartesianRobustInvDynStarController::state_interface_configuration() const
 {
   std::vector<std::string> names = joint_names_;
 
@@ -222,7 +222,7 @@ CartesianRobustAdaptiveInvDynController::state_interface_configuration() const
 // ============================================================================
 
 controller_interface::CallbackReturn
-CartesianRobustAdaptiveInvDynController::on_init()
+CartesianRobustInvDynStarController::on_init()
 {
   try {
     auto_declare<std::vector<std::string>>("joints", std::vector<std::string>{});
@@ -315,7 +315,7 @@ CartesianRobustAdaptiveInvDynController::on_init()
   } catch (const std::exception & e) {
     RCLCPP_ERROR(
       get_node()->get_logger(),
-      "Exception during CartesianRobustAdaptiveInvDynController::on_init(): %s",
+      "Exception during CartesianRobustInvDynStarController::on_init(): %s",
       e.what());
     return controller_interface::CallbackReturn::ERROR;
   }
@@ -328,7 +328,7 @@ CartesianRobustAdaptiveInvDynController::on_init()
 // ============================================================================
 
 controller_interface::CallbackReturn
-CartesianRobustAdaptiveInvDynController::on_configure(
+CartesianRobustInvDynStarController::on_configure(
   const rclcpp_lifecycle::State & previous_state)
 {
   (void)previous_state;
@@ -651,13 +651,13 @@ CartesianRobustAdaptiveInvDynController::on_configure(
     desired_cartesian_sub_ =
       get_node()->create_subscription<geometry_msgs::msg::PoseStamped>(
         "~/desired_cartesian_pose", rclcpp::QoS(1).reliable().durability_volatile(),
-        std::bind(&CartesianRobustAdaptiveInvDynController::desiredCartesianCallback,
+        std::bind(&CartesianRobustInvDynStarController::desiredCartesianCallback,
           this, std::placeholders::_1));
 
     trajectory_sub_ =
       get_node()->create_subscription<trajectory_msgs::msg::MultiDOFJointTrajectory>(
         "~/desired_cartesian_trajectory", rclcpp::QoS(1).best_effort().durability_volatile(),
-        std::bind(&CartesianRobustAdaptiveInvDynController::trajectoryCallback,
+        std::bind(&CartesianRobustInvDynStarController::trajectoryCallback,
           this, std::placeholders::_1));
 
     reference_echo_pub_ =
@@ -786,7 +786,7 @@ CartesianRobustAdaptiveInvDynController::on_configure(
 
     RCLCPP_INFO(
       get_node()->get_logger(),
-      "Configured CartesianRobustAdaptiveInvDynController with DOF=%zu, "
+      "Configured CartesianRobustInvDynStarController with DOF=%zu, "
       "adaptive_enabled=%s, dynamics_method='%s', operational_damping=%g.",
       dof,
       adaptive_enabled_ ? "true" : "false",
@@ -824,7 +824,7 @@ CartesianRobustAdaptiveInvDynController::on_configure(
 // ============================================================================
 
 controller_interface::CallbackReturn
-CartesianRobustAdaptiveInvDynController::on_activate(
+CartesianRobustInvDynStarController::on_activate(
   const rclcpp_lifecycle::State & previous_state)
 {
   (void)previous_state;
@@ -917,7 +917,7 @@ CartesianRobustAdaptiveInvDynController::on_activate(
 }
 
 controller_interface::CallbackReturn
-CartesianRobustAdaptiveInvDynController::on_deactivate(
+CartesianRobustInvDynStarController::on_deactivate(
   const rclcpp_lifecycle::State & previous_state)
 {
   (void)previous_state;
@@ -936,7 +936,7 @@ CartesianRobustAdaptiveInvDynController::on_deactivate(
 // ============================================================================
 
 controller_interface::return_type
-CartesianRobustAdaptiveInvDynController::update(
+CartesianRobustInvDynStarController::update(
   const rclcpp::Time & time,
   const rclcpp::Duration & period)
 {
@@ -999,7 +999,7 @@ CartesianRobustAdaptiveInvDynController::update(
 // 6. Reference handling
 // ============================================================================
 
-void CartesianRobustAdaptiveInvDynController::desiredCartesianCallback(
+void CartesianRobustInvDynStarController::desiredCartesianCallback(
   const geometry_msgs::msg::PoseStamped::SharedPtr msg)
 {
   if (!msg) {
@@ -1015,7 +1015,7 @@ void CartesianRobustAdaptiveInvDynController::desiredCartesianCallback(
   }
 }
 
-bool CartesianRobustAdaptiveInvDynController::acceptDesiredCartesianState(
+bool CartesianRobustInvDynStarController::acceptDesiredCartesianState(
   const geometry_msgs::msg::PoseStamped & msg)
 {
   if (msg.header.frame_id != fixed_frame_) {
@@ -1038,7 +1038,7 @@ bool CartesianRobustAdaptiveInvDynController::acceptDesiredCartesianState(
   return enqueueReference(next);
 }
 
-void CartesianRobustAdaptiveInvDynController::trajectoryCallback(
+void CartesianRobustInvDynStarController::trajectoryCallback(
   const trajectory_msgs::msg::MultiDOFJointTrajectory::SharedPtr msg)
 {
   const auto reject = [this]() {
@@ -1092,7 +1092,7 @@ void CartesianRobustAdaptiveInvDynController::trajectoryCallback(
   }
 }
 
-bool CartesianRobustAdaptiveInvDynController::enqueueReference(
+bool CartesianRobustInvDynStarController::enqueueReference(
   const CartesianReference & reference)
 {
   // Lock only in the non-update callback. The update thread never waits for it.
@@ -1121,7 +1121,7 @@ bool CartesianRobustAdaptiveInvDynController::enqueueReference(
   return true;
 }
 
-void CartesianRobustAdaptiveInvDynController::applyPendingReference(
+void CartesianRobustInvDynStarController::applyPendingReference(
   const rclcpp::Time & time)
 {
   const auto now_ns = time.nanoseconds();
@@ -1161,7 +1161,7 @@ void CartesianRobustAdaptiveInvDynController::applyPendingReference(
   }
 }
 
-void CartesianRobustAdaptiveInvDynController::publishAppliedReference(
+void CartesianRobustInvDynStarController::publishAppliedReference(
   const rclcpp::Time & time)
 {
   // Limit additional telemetry to 50 Hz of controller time.
@@ -1196,7 +1196,7 @@ void CartesianRobustAdaptiveInvDynController::publishAppliedReference(
 // 7. State reading and kinematics
 // ============================================================================
 
-bool CartesianRobustAdaptiveInvDynController::readStateInterfaces()
+bool CartesianRobustInvDynStarController::readStateInterfaces()
 {
   if (state_interfaces_.size() != 2 * joint_names_.size()) {
     RCLCPP_ERROR_THROTTLE(
@@ -1245,7 +1245,7 @@ bool CartesianRobustAdaptiveInvDynController::readStateInterfaces()
   return true;
 }
 
-bool CartesianRobustAdaptiveInvDynController::computeCartesianPoseKinematics()
+bool CartesianRobustInvDynStarController::computeCartesianPoseKinematics()
 {
   if (!kinematics_adapter_.computeTcpPoseKinematics(
       q_,
@@ -1285,7 +1285,7 @@ bool CartesianRobustAdaptiveInvDynController::computeCartesianPoseKinematics()
 // 8. Operational-space inverse dynamics and robust-adaptive law
 // ============================================================================
 
-bool CartesianRobustAdaptiveInvDynController::computeCartesianInvDynCommand()
+bool CartesianRobustInvDynStarController::computeCartesianInvDynCommand()
 {
   const std::size_t task_dim = joint_names_.size();
 
@@ -1522,12 +1522,12 @@ bool CartesianRobustAdaptiveInvDynController::computeCartesianInvDynCommand()
   return true;
 }
 
-void CartesianRobustAdaptiveInvDynController::updateAdaptiveWrench(
+void CartesianRobustInvDynStarController::updateAdaptiveWrench(
     const double dt)
 {
     adaptive_wrench_.setZero();
 
-    // RAC OFF: disable adaptive contribution.
+    // RIDOSC* OFF: disable adaptive contribution.
     if (!adaptive_enabled_) {
         return;
     }
@@ -1609,7 +1609,7 @@ void CartesianRobustAdaptiveInvDynController::updateAdaptiveWrench(
 // 9. Jacobian diagnostics
 // ============================================================================
 
-bool CartesianRobustAdaptiveInvDynController::computeSquareJacobianConditioning()
+bool CartesianRobustInvDynStarController::computeSquareJacobianConditioning()
 {
   if (Jx_.rows() == 0 || Jx_.cols() == 0) {
     jacobian_condition_ = std::numeric_limits<double>::infinity();
@@ -1637,12 +1637,12 @@ bool CartesianRobustAdaptiveInvDynController::computeSquareJacobianConditioning(
   return std::isfinite(jacobian_condition_);
 }
 
-void CartesianRobustAdaptiveInvDynController::computeJacobianConditioning()
+void CartesianRobustInvDynStarController::computeJacobianConditioning()
 {
   computeSquareJacobianConditioning();
 }
 
-void CartesianRobustAdaptiveInvDynController::computeJacobianColumnNorms()
+void CartesianRobustInvDynStarController::computeJacobianColumnNorms()
 {
   if (Jop_.cols() == 0) {
     jacobian_column_norms_.resize(0);
@@ -1660,7 +1660,7 @@ void CartesianRobustAdaptiveInvDynController::computeJacobianColumnNorms()
 // 10. Safety filter and command writing
 // ============================================================================
 
-void CartesianRobustAdaptiveInvDynController::applyVelocityLimitTorqueFilter(
+void CartesianRobustInvDynStarController::applyVelocityLimitTorqueFilter(
   const Eigen::VectorXd & qdot,
   Eigen::VectorXd & tau)
 {
@@ -1713,7 +1713,7 @@ void CartesianRobustAdaptiveInvDynController::applyVelocityLimitTorqueFilter(
   }
 }
 
-bool CartesianRobustAdaptiveInvDynController::writeCommandInterfaces()
+bool CartesianRobustInvDynStarController::writeCommandInterfaces()
 {
   if (command_interfaces_.size() != static_cast<std::size_t>(tau_.size())) {
     RCLCPP_ERROR_THROTTLE(
@@ -1745,7 +1745,7 @@ bool CartesianRobustAdaptiveInvDynController::writeCommandInterfaces()
 // 11. Standard publishers
 // ============================================================================
 
-void CartesianRobustAdaptiveInvDynController::publishDesiredCartesianState()
+void CartesianRobustInvDynStarController::publishDesiredCartesianState()
 {
   fillPoseStamped(
     desired_cartesian_msg_,
@@ -1757,7 +1757,7 @@ void CartesianRobustAdaptiveInvDynController::publishDesiredCartesianState()
   desired_cartesian_pub_->publish(desired_cartesian_msg_);
 }
 
-void CartesianRobustAdaptiveInvDynController::publishCurrentCartesianState()
+void CartesianRobustInvDynStarController::publishCurrentCartesianState()
 {
   fillPoseStamped(
     current_cartesian_msg_,
@@ -1769,7 +1769,7 @@ void CartesianRobustAdaptiveInvDynController::publishCurrentCartesianState()
   current_cartesian_pub_->publish(current_cartesian_msg_);
 }
 
-void CartesianRobustAdaptiveInvDynController::publishCartesianErrorState()
+void CartesianRobustInvDynStarController::publishCartesianErrorState()
 {
   const rclcpp::Time stamp = get_node()->now();
 
@@ -1806,12 +1806,12 @@ void CartesianRobustAdaptiveInvDynController::publishCartesianErrorState()
   }
 }
 
-void CartesianRobustAdaptiveInvDynController::publishDebugState()
+void CartesianRobustInvDynStarController::publishDebugState()
 {
   publishCartesianErrorState();
 }
 
-void CartesianRobustAdaptiveInvDynController::publishFullDebugState()
+void CartesianRobustInvDynStarController::publishFullDebugState()
 {
   const rclcpp::Time stamp = get_node()->now();
 
@@ -1868,7 +1868,7 @@ void CartesianRobustAdaptiveInvDynController::publishFullDebugState()
   jacobian_column_norms_pub_->publish(jacobian_column_norms_msg_);
 }
 
-void CartesianRobustAdaptiveInvDynController::publishRobustAdaptiveDebugState()
+void CartesianRobustInvDynStarController::publishRobustAdaptiveDebugState()
 {
   const rclcpp::Time stamp = get_node()->now();
 
@@ -1912,7 +1912,7 @@ void CartesianRobustAdaptiveInvDynController::publishRobustAdaptiveDebugState()
 // 12. Utility helpers
 // ============================================================================
 
-bool CartesianRobustAdaptiveInvDynController::expandVector3(
+bool CartesianRobustInvDynStarController::expandVector3(
   const std::vector<double> & input,
   Eigen::Vector3d & output,
   const std::string & field_name)
@@ -1926,7 +1926,7 @@ bool CartesianRobustAdaptiveInvDynController::expandVector3(
   return output.allFinite();
 }
 
-bool CartesianRobustAdaptiveInvDynController::quaternionVectorToRotation(
+bool CartesianRobustInvDynStarController::quaternionVectorToRotation(
   const std::vector<double> & input,
   Eigen::Matrix3d & output,
   const std::string & field_name)
@@ -1948,7 +1948,7 @@ bool CartesianRobustAdaptiveInvDynController::quaternionVectorToRotation(
   return output.allFinite();
 }
 
-Eigen::Quaterniond CartesianRobustAdaptiveInvDynController::rotationToQuaternion(
+Eigen::Quaterniond CartesianRobustInvDynStarController::rotationToQuaternion(
   const Eigen::Matrix3d & R)
 {
   Eigen::Quaterniond q(R);
@@ -1956,7 +1956,7 @@ Eigen::Quaterniond CartesianRobustAdaptiveInvDynController::rotationToQuaternion
   return q;
 }
 
-Eigen::Vector3d CartesianRobustAdaptiveInvDynController::computeOrientationError(
+Eigen::Vector3d CartesianRobustInvDynStarController::computeOrientationError(
   const Eigen::Matrix3d & R_des,
   const Eigen::Matrix3d & R)
 {
@@ -1975,7 +1975,7 @@ Eigen::Vector3d CartesianRobustAdaptiveInvDynController::computeOrientationError
   return e;
 }
 
-void CartesianRobustAdaptiveInvDynController::fillPoseStamped(
+void CartesianRobustInvDynStarController::fillPoseStamped(
   geometry_msgs::msg::PoseStamped & msg,
   const std::string & frame_id,
   const rclcpp::Time & stamp,
@@ -2000,5 +2000,5 @@ void CartesianRobustAdaptiveInvDynController::fillPoseStamped(
 }  // namespace smm_controllers
 
 PLUGINLIB_EXPORT_CLASS(
-  smm_controllers::CartesianRobustAdaptiveInvDynController,
+  smm_controllers::CartesianRobustInvDynStarController,
   controller_interface::ControllerInterface)
