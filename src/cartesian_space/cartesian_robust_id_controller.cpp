@@ -2,6 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <unordered_set>
+#include <iostream>
+#include "smm_screws/robot_parameters.h"
 #include <stdexcept>
 #include <sstream>
 
@@ -43,6 +47,7 @@ controller_interface::CallbackReturn CartesianRobustInvDynController::on_init()
     auto_declare<std::vector<double>>("x_des", std::vector<double>{});
     auto_declare<std::vector<double>>("orientation_des", std::vector<double>{});
 
+    auto_declare<double>("reference_timeout_s", 0.25);
     auto_declare<bool>("hold_initial_position", true);
     auto_declare<bool>("publish_error_state", true);
     auto_declare<bool>("publish_desired_state", true);
@@ -119,6 +124,21 @@ CartesianRobustInvDynController::state_interface_configuration() const
 controller_interface::CallbackReturn CartesianRobustInvDynController::on_configure(
   const rclcpp_lifecycle::State &)
 {
+  try {
+    {
+        std::lock_guard<std::mutex> lock(reference_mutex_);
+        reference_accepting_ = false;
+        reference_pending_ = false;
+        latest_trajectory_stamp_ns_ = 0;
+    }
+    reference_timeout_s_ = get_node()->get_parameter("reference_timeout_s").as_double();
+    if (!std::isfinite(reference_timeout_s_) || reference_timeout_s_ < 0.1 ||
+        reference_timeout_s_ > 2.0)
+    {
+        RCLCPP_ERROR(get_node()->get_logger(), "reference_timeout_s must be 0.1..2.0 s");
+        return controller_interface::CallbackReturn::ERROR;
+    }
+
     joint_names_ = get_node()->get_parameter("joints").as_string_array();
 
     kp_position_ = get_node()->get_parameter("kp_position").as_double_array();
@@ -201,9 +221,47 @@ controller_interface::CallbackReturn CartesianRobustInvDynController::on_configu
 
     const auto n = joint_names_.size();
 
-    if (n == 0) {
-        RCLCPP_ERROR(get_node()->get_logger(), "Parameter 'joints' is empty.");
-        return controller_interface::CallbackReturn::ERROR;
+    // Selected nonredundant Cartesian task: [linear; angular], at most 6 rows.
+    if (n < 3 || n > 6 || n > static_cast<std::size_t>(robot_params::MAX_DOF)) {
+        throw std::runtime_error("Expected 3..6 active SMM joints within the core DOF limit.");
+    }
+    const std::unordered_set<std::string> unique_names(joint_names_.begin(), joint_names_.end());
+    if (unique_names.size() != n || unique_names.count("") != 0) {
+        throw std::runtime_error("Joint names must be nonempty and unique.");
+    }
+    if (fixed_frame_.empty() || kinematics_data_dir_.empty() || dynamics_data_dir_.empty() ||
+        kinematics_data_dir_ != dynamics_data_dir_) {
+        throw std::runtime_error("Use the same nonempty synthesis directory for both adapters.");
+    }
+    if (!std::isfinite(task_acceleration_scale_) || task_acceleration_scale_ < 0.0 ||
+        !std::isfinite(condition_soft_limit_) || condition_soft_limit_ < 1.0 ||
+        !std::isfinite(condition_hard_limit_) || condition_hard_limit_ <= condition_soft_limit_ ||
+        !std::isfinite(operational_damping_) || operational_damping_ <= 0.0 ||
+        operational_damping_ > std::numeric_limits<float>::max()) {
+        throw std::runtime_error("Invalid acceleration scale, conditioning limits or damping.");
+    }
+    const auto valid_gains = [](const std::vector<double> & v) {
+        return std::all_of(v.begin(), v.end(), [](double x) {
+            return std::isfinite(x) && x >= 0.0;
+        });
+    };
+    for (const auto * v : {&kp_position_, &kd_position_, &kp_orientation_, &kd_orientation_}) {
+        if (!valid_gains(*v)) {
+            throw std::runtime_error("PD gains must be finite and nonnegative.");
+        }
+    }
+    for (const auto * v : {&lambda_position, &lambda_orientation, &k1_position,
+                          &k1_orientation, &k2_position, &k2_orientation}) {
+        if (!valid_gains(*v)) {
+            throw std::runtime_error("Robust gains must be finite and nonnegative.");
+        }
+    }
+    if (!hold_initial_position_ && x_des_.empty()) {
+        throw std::runtime_error("Provide x_des or enable initial-pose hold.");
+    }
+    if (n > 3 && hold_initial_position_ && x_des_.empty() && !orientation_des_.empty()) {
+        // Both existing controllers hold the measured orientation in this mode.
+        RCLCPP_WARN(get_node()->get_logger(), "Initial-pose hold ignores orientation_des.");
     }
 
     if (
@@ -246,18 +304,9 @@ controller_interface::CallbackReturn CartesianRobustInvDynController::on_configu
         return controller_interface::CallbackReturn::ERROR;
     }
 
-    if (tanh_kappa_ <= 0.0) {
-        RCLCPP_WARN(
-            get_node()->get_logger(),
-            "tanh_kappa must be positive. Resetting to 5.0.");
-        tanh_kappa_ = 5.0;
-    }
-
-    if (effort_limit_ <= 0.0) {
-        RCLCPP_WARN(
-            get_node()->get_logger(),
-            "effort_limit must be positive. Resetting to 80.0.");
-        effort_limit_ = 80.0;
+    if (!std::isfinite(tanh_kappa_) || tanh_kappa_ <= 0.0 ||
+        !std::isfinite(effort_limit_) || effort_limit_ <= 0.0) {
+        throw std::runtime_error("tanh_kappa and effort_limit must be finite and positive.");
     }
 
     // Effort limits
@@ -278,7 +327,7 @@ controller_interface::CallbackReturn CartesianRobustInvDynController::on_configu
     }
 
     for (Eigen::Index i = 0; i < joint_effort_limits_.size(); ++i) {
-      if (joint_effort_limits_(i) <= 0.0) {
+      if (!std::isfinite(joint_effort_limits_(i)) || joint_effort_limits_(i) <= 0.0) {
         throw std::runtime_error("All joint_effort_limits values must be positive.");
       }
     }
@@ -317,25 +366,10 @@ controller_interface::CallbackReturn CartesianRobustInvDynController::on_configu
     const auto joint_velocity_limits_param =
       get_node()->get_parameter("joint_velocity_limits").as_double_array();
 
-    if (default_velocity_limit_ <= 0.0) {
-      RCLCPP_WARN(
-        get_node()->get_logger(),
-        "default_velocity_limit must be positive. Resetting to 4.0841 rad/s.");
-      default_velocity_limit_ = 4.0841;
-    }
-
-    if (velocity_soft_margin_ <= 0.0) {
-      RCLCPP_WARN(
-        get_node()->get_logger(),
-        "velocity_soft_margin must be positive. Resetting to 0.25 rad/s.");
-      velocity_soft_margin_ = 0.25;
-    }
-
-    if (velocity_brake_gain_ < 0.0) {
-      RCLCPP_WARN(
-        get_node()->get_logger(),
-        "velocity_brake_gain must be non-negative. Resetting to 15.0.");
-      velocity_brake_gain_ = 15.0;
+    if (!std::isfinite(default_velocity_limit_) || default_velocity_limit_ <= 0.0 ||
+        !std::isfinite(velocity_soft_margin_) || velocity_soft_margin_ <= 0.0 ||
+        !std::isfinite(velocity_brake_gain_) || velocity_brake_gain_ < 0.0) {
+        throw std::runtime_error("Invalid velocity limiter configuration.");
     }
 
     joint_velocity_limits_.resize(n);
@@ -354,7 +388,7 @@ controller_interface::CallbackReturn CartesianRobustInvDynController::on_configu
     }
 
     for (Eigen::Index i = 0; i < joint_velocity_limits_.size(); ++i) {
-      if (joint_velocity_limits_(i) <= 0.0) {
+      if (!std::isfinite(joint_velocity_limits_(i)) || joint_velocity_limits_(i) <= 0.0) {
         throw std::runtime_error("All joint_velocity_limits values must be positive.");
       }
     }
@@ -535,19 +569,37 @@ controller_interface::CallbackReturn CartesianRobustInvDynController::on_configu
         return controller_interface::CallbackReturn::ERROR;
     }
 
+    configured_reference_ = CartesianReference{};
+    configured_reference_.position = x_des_eig_;
+    configured_reference_.orientation = R_des_;
+
+    // Same command/telemetry split as RAC.
     desired_cartesian_sub_ =
         get_node()->create_subscription<geometry_msgs::msg::PoseStamped>(
-        "~/desired_cartesian_state",
-        rclcpp::SystemDefaultsQoS(),
-        std::bind(
-            &CartesianRobustInvDynController::desiredCartesianCallback,
-            this,
-            std::placeholders::_1));
+            "~/desired_cartesian_pose", rclcpp::QoS(1).reliable().durability_volatile(),
+            std::bind(&CartesianRobustInvDynController::desiredCartesianCallback,
+                this, std::placeholders::_1));
+
+    trajectory_sub_ =
+        get_node()->create_subscription<trajectory_msgs::msg::MultiDOFJointTrajectory>(
+            "~/desired_cartesian_trajectory", rclcpp::QoS(1).best_effort().durability_volatile(),
+            std::bind(&CartesianRobustInvDynController::trajectoryCallback,
+                this, std::placeholders::_1));
+
+    reference_echo_pub_ =
+        get_node()->create_publisher<trajectory_msgs::msg::MultiDOFJointTrajectory>(
+            "~/applied_cartesian_setpoint", rclcpp::QoS(1).best_effort().durability_volatile());
+    reference_echo_msg_.header.frame_id = fixed_frame_;
+    reference_echo_msg_.joint_names = {"tcp"};
+    reference_echo_msg_.points.resize(1);
+    reference_echo_msg_.points[0].transforms.resize(1);
+    reference_echo_msg_.points[0].velocities.resize(1);
+    reference_echo_msg_.points[0].accelerations.resize(1);
 
     if (publish_desired_state_) {
         desired_cartesian_pub_ =
         get_node()->create_publisher<geometry_msgs::msg::PoseStamped>(
-            "~/desired_cartesian_state_out",
+            "~/desired_cartesian_state",
             rclcpp::SystemDefaultsQoS());
     }
 
@@ -632,6 +684,19 @@ controller_interface::CallbackReturn CartesianRobustInvDynController::on_configu
             "~/jacobian_column_norms",
             rclcpp::SystemDefaultsQoS());
 
+        // Common task-space diagnostics; identical message layout to RAC.
+        const std::vector<std::string> components{"x", "y", "z", "rx", "ry", "rz"};
+        const auto init_debug = [&](auto & pub, auto & msg, const char * topic) {
+            pub = get_node()->create_publisher<sensor_msgs::msg::JointState>(
+                topic, rclcpp::SystemDefaultsQoS());
+            msg.name.assign(components.begin(), components.begin() + n);
+            msg.header.frame_id = fixed_frame_;
+            msg.effort.resize(n, 0.0);
+        };
+        init_debug(sliding_variable_pub_, sliding_variable_msg_, "~/sliding_variable");
+        init_debug(nominal_wrench_pub_, nominal_wrench_msg_, "~/nominal_wrench");
+        init_debug(robust_wrench_pub_, robust_wrench_msg_, "~/robust_wrench");
+
         task_torque_msg_.name = joint_names_;
         gravity_torque_msg_.name = joint_names_;
         commanded_torque_msg_.name = joint_names_;
@@ -650,9 +715,13 @@ controller_interface::CallbackReturn CartesianRobustInvDynController::on_configu
 
     RCLCPP_INFO(
         get_node()->get_logger(),
-        "Cartesian pose reference topic: ~/desired_cartesian_state");
+        "Cartesian reference topics: ~/desired_cartesian_pose and ~/desired_cartesian_trajectory");
 
     return controller_interface::CallbackReturn::SUCCESS;
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR(get_node()->get_logger(), "RIDOSC configure failed: %s", e.what());
+    return controller_interface::CallbackReturn::ERROR;
+  }
 }
 
 controller_interface::CallbackReturn CartesianRobustInvDynController::on_activate(
@@ -678,6 +747,22 @@ controller_interface::CallbackReturn CartesianRobustInvDynController::on_activat
     return controller_interface::CallbackReturn::ERROR;
   }
 
+  // Validate actual loaned interfaces, not merely their count.
+  const auto expected_commands = command_interface_configuration().names;
+  const auto expected_states = state_interface_configuration().names;
+  for (std::size_t i = 0; i < n; ++i) {
+    if (command_interfaces_[i].get_name() != expected_commands[i]) {
+      RCLCPP_ERROR(get_node()->get_logger(), "RIDOSC command interface order mismatch.");
+      return controller_interface::CallbackReturn::ERROR;
+    }
+  }
+  for (std::size_t i = 0; i < 2 * n; ++i) {
+    if (state_interfaces_[i].get_name() != expected_states[i]) {
+      RCLCPP_ERROR(get_node()->get_logger(), "RIDOSC state interface order mismatch.");
+      return controller_interface::CallbackReturn::ERROR;
+    }
+  }
+
   RCLCPP_INFO(
     get_node()->get_logger(),
     "Command interface order:");
@@ -701,7 +786,17 @@ controller_interface::CallbackReturn CartesianRobustInvDynController::on_activat
     return controller_interface::CallbackReturn::ERROR;
   }
 
-  if (hold_initial_position_ || x_des_.empty()) {
+  x_des_eig_ = configured_reference_.position;
+  R_des_ = configured_reference_.orientation;
+  xdot_des_eig_.setZero();
+  omega_des_.setZero();
+  xddot_des_eig_.setZero();
+  omega_dot_des_.setZero();
+  trajectory_active_ = false;
+  applied_trajectory_stamp_ns_ = 0;
+  last_reference_echo_ns_ = -1;
+
+  if (hold_initial_position_ && x_des_.empty()) {
     x_des_eig_ = x_;
     R_des_ = R_;
 
@@ -713,114 +808,284 @@ controller_interface::CallbackReturn CartesianRobustInvDynController::on_activat
       "CartesianRobustInvDynController holding initial TCP pose.");
   }
 
+  tau_.setZero();
+  tau_task_.setZero();
+  if (!writeCommandInterfaces()) {
+    return controller_interface::CallbackReturn::ERROR;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(reference_mutex_);
+    reference_pending_ = false;
+    latest_trajectory_stamp_ns_ = 0;
+    reference_accepting_ = true;
+  }
   return controller_interface::CallbackReturn::SUCCESS;
 }
 
+controller_interface::CallbackReturn CartesianRobustInvDynController::on_deactivate(
+  const rclcpp_lifecycle::State & previous_state)
+{
+  (void)previous_state;
+  {
+    std::lock_guard<std::mutex> lock(reference_mutex_);
+    reference_accepting_ = false;
+    reference_pending_ = false;
+    latest_trajectory_stamp_ns_ = 0;
+  }
+  trajectory_active_ = false;
+  // Best-effort zero effort in simulation. This is not a gravity-supporting stop.
+  tau_.setZero();
+  tau_task_.setZero();
+  return writeCommandInterfaces() ? controller_interface::CallbackReturn::SUCCESS :
+         controller_interface::CallbackReturn::ERROR;
+}
+
 controller_interface::return_type CartesianRobustInvDynController::update(
-  const rclcpp::Time &,
+  const rclcpp::Time & time,
   const rclcpp::Duration &)
 {
-  if (!readStateInterfaces()) {
-    return controller_interface::return_type::ERROR;
-  }
-
-  if (!computeCartesianPoseKinematics()) {
-    return controller_interface::return_type::ERROR;
-  }
-
-  // [16-7-26] Removed - it s too harsh for simulation
-  //if (!computeCartesianInvDynCommand()) {
-  //  return controller_interface::return_type::ERROR;
-  //}
-
-  if (!computeCartesianInvDynCommand()) {
-    RCLCPP_WARN_THROTTLE(
-        get_node()->get_logger(),
-        *get_node()->get_clock(),
-        1000,
-        "Cartesian inverse dynamics failed. Sending zero effort for this cycle.");
-
+  // Never publish a newly successful command on a failed computation/write.
+  const auto fault = [this](const char * reason) {
+    RCLCPP_ERROR_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(),
+      1000, "RIDOSC update failed: %s; requesting zero effort (simulation only).", reason);
     tau_.setZero();
-    tau_task_ = tau_;
-
-    writeCommandInterfaces();
-
-    return controller_interface::return_type::OK;
-  }
-
-
-  publishDesiredCartesianState();
-  publishCurrentCartesianState();
-  publishCartesianErrorState();
-  publishDebugState();
-  publishFullDebugState();
-
-  if (!writeCommandInterfaces()) {
+    tau_task_.setZero();
+    if (!writeCommandInterfaces()) {
+      RCLCPP_ERROR(get_node()->get_logger(), "RIDOSC fault: zero effort write failed.");
+    }
     return controller_interface::return_type::ERROR;
-  }
+  };
 
+  try {
+    applyPendingReference(time);
+    if (!readStateInterfaces()) {
+      return fault("invalid state");
+    }
+    if (!computeCartesianPoseKinematics()) {
+      return fault("invalid TCP kinematics");
+    }
+    if (!computeCartesianInvDynCommand()) {
+      return fault("invalid inverse dynamics");
+    }
+    if (!writeCommandInterfaces()) {
+      return fault("effort write");
+    }
+    publishDesiredCartesianState();
+    publishAppliedReference(time);
+    publishCurrentCartesianState();
+    publishCartesianErrorState();
+    publishDebugState();
+    publishFullDebugState();
+  } catch (const std::exception & e) {
+    return fault(e.what());
+  }
   return controller_interface::return_type::OK;
 }
 
 void CartesianRobustInvDynController::desiredCartesianCallback(
   const geometry_msgs::msg::PoseStamped::SharedPtr msg)
 {
-  if (!msg) {
-    return;
+  if (msg && !acceptDesiredCartesianState(*msg)) {
+    RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(),
+      1000, "Rejected Cartesian pose command (frame/value or active trajectory).");
   }
-
-  if (!acceptDesiredCartesianState(*msg)) {
-    return;
-  }
-
-  RCLCPP_INFO(
-    get_node()->get_logger(),
-    "Accepted desired Cartesian TCP pose. Position: [%.4f, %.4f, %.4f]",
-    x_des_eig_(0),
-    x_des_eig_(1),
-    x_des_eig_(2));
 }
 
 bool CartesianRobustInvDynController::acceptDesiredCartesianState(
   const geometry_msgs::msg::PoseStamped & msg)
 {
-  x_des_eig_(0) = msg.pose.position.x;
-  x_des_eig_(1) = msg.pose.position.y;
-  x_des_eig_(2) = msg.pose.position.z;
-
-  Eigen::Quaterniond q_des(
-    msg.pose.orientation.w,
-    msg.pose.orientation.x,
-    msg.pose.orientation.y,
-    msg.pose.orientation.z);
-
-  if (q_des.norm() < 1e-9) {
-    RCLCPP_WARN(
-      get_node()->get_logger(),
-      "Received invalid desired orientation quaternion. Ignoring command.");
+  if (msg.header.frame_id != fixed_frame_) {
     return false;
   }
 
-  q_des.normalize();
-  R_des_ = q_des.toRotationMatrix();
+  CartesianReference next;  // stationary reference: all derivatives are zero
+  const auto & p = msg.pose.position;
+  const auto & q = msg.pose.orientation;
+  next.position << p.x, p.y, p.z;
+  Eigen::Quaterniond rotation(q.w, q.x, q.y, q.z);
+  const double norm = rotation.norm();
+  if (!next.position.allFinite() || !rotation.coeffs().allFinite() ||
+      !std::isfinite(norm) || norm < 1.e-9)
+  {
+    return false;
+  }
+  rotation.normalize();
+  next.orientation = rotation.toRotationMatrix();
+  return enqueueReference(next);
+}
 
-  xdot_des_eig_.setZero();
-  omega_des_.setZero();
+void CartesianRobustInvDynController::trajectoryCallback(
+  const trajectory_msgs::msg::MultiDOFJointTrajectory::SharedPtr msg)
+{
+  const auto reject = [this]() {
+    RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(),
+      1000, "Rejected Cartesian trajectory setpoint (shape/frame/time/value).");
+  };
+  if (!msg || msg->header.frame_id != fixed_frame_ ||
+      msg->joint_names.size() != 1 || msg->joint_names[0] != "tcp" ||
+      msg->points.size() != 1)
+  {
+    reject();
+    return;
+  }
+  const auto & point = msg->points[0];
+  if (point.transforms.size() != 1 || point.velocities.size() != 1 ||
+      point.accelerations.size() != 1 || point.time_from_start.sec != 0 ||
+      point.time_from_start.nanosec != 0)
+  {
+    reject();
+    return;
+  }
+  const auto & tf = point.transforms[0];
+  const auto & vel = point.velocities[0];
+  const auto & acc = point.accelerations[0];
+  CartesianReference next;
+  next.position << tf.translation.x, tf.translation.y, tf.translation.z;
+  next.velocity << vel.linear.x, vel.linear.y, vel.linear.z;
+  next.omega << vel.angular.x, vel.angular.y, vel.angular.z;
+  next.acceleration << acc.linear.x, acc.linear.y, acc.linear.z;
+  next.angular_acceleration << acc.angular.x, acc.angular.y, acc.angular.z;
 
-  hold_initial_position_ = false;
+  Eigen::Quaterniond rotation(tf.rotation.w, tf.rotation.x,
+    tf.rotation.y, tf.rotation.z);
+  const double norm = rotation.norm();
+  if (!next.position.allFinite() || !next.velocity.allFinite() ||
+      !next.omega.allFinite() || !next.acceleration.allFinite() ||
+      !next.angular_acceleration.allFinite() || !rotation.coeffs().allFinite() ||
+      !std::isfinite(norm) || norm < 1.e-9 ||
+      msg->header.stamp.sec < 0 || msg->header.stamp.nanosec >= 1000000000U)
+  {
+    reject();
+    return;
+  }
+  rotation.normalize();
+  next.orientation = rotation.toRotationMatrix();
+  next.stamp_ns = static_cast<std::int64_t>(msg->header.stamp.sec) * 1000000000LL +
+    msg->header.stamp.nanosec;
+  next.trajectory = true;
+  if (!enqueueReference(next)) {
+    reject();
+  }
+}
 
+bool CartesianRobustInvDynController::enqueueReference(
+  const CartesianReference & reference)
+{
+  // Lock only in the non-update callback. The update thread never waits for it.
+  std::lock_guard<std::mutex> lock(reference_mutex_);
+  if (!reference_accepting_) {
+    return false;
+  }
+  const auto now_ns = get_node()->now().nanoseconds();
+  const auto timeout_ns = static_cast<std::int64_t>(reference_timeout_s_ * 1.e9);
+  if (reference.trajectory) {
+    if (reference.stamp_ns <= latest_trajectory_stamp_ns_ ||
+        reference.stamp_ns > now_ns + 50000000LL ||
+        now_ns - reference.stamp_ns > timeout_ns)
+    {
+      return false;
+    }
+    latest_trajectory_stamp_ns_ = reference.stamp_ns;
+  } else if (latest_trajectory_stamp_ns_ > 0 &&
+      now_ns - latest_trajectory_stamp_ns_ <= timeout_ns)
+  {
+    // Do not allow pose-only commands to interrupt a fresh trajectory stream.
+    return false;
+  }
+  pending_reference_ = reference;
+  reference_pending_ = true;
   return true;
 }
+
+void CartesianRobustInvDynController::applyPendingReference(
+  const rclcpp::Time & time)
+{
+  const auto now_ns = time.nanoseconds();
+  const auto timeout_ns = static_cast<std::int64_t>(reference_timeout_s_ * 1.e9);
+  {
+    std::unique_lock<std::mutex> lock(reference_mutex_, std::try_to_lock);
+    if (lock.owns_lock() && reference_pending_) {
+      const auto & r = pending_reference_;
+      reference_pending_ = false;
+      // Recheck age on consumption: a delayed pair must not move the target.
+      if (!r.trajectory || (r.stamp_ns <= now_ns + 50000000LL &&
+          now_ns - r.stamp_ns <= timeout_ns))
+      {
+        x_des_eig_ = r.position;
+        R_des_ = r.orientation;
+        xdot_des_eig_ = r.velocity;
+        omega_des_ = r.omega;
+        xddot_des_eig_ = r.acceleration;
+        omega_dot_des_ = r.angular_acceleration;
+        trajectory_active_ = r.trajectory;
+        applied_trajectory_stamp_ns_ = r.stamp_ns;
+      }
+    }
+  }
+  if (trajectory_active_ &&
+      (now_ns - applied_trajectory_stamp_ns_ > timeout_ns ||
+       applied_trajectory_stamp_ns_ > now_ns + 50000000LL))
+  {
+    // Freeze the last applied pose and remove all feedforward. Not an E-stop.
+    xdot_des_eig_.setZero();
+    omega_des_.setZero();
+    xddot_des_eig_.setZero();
+    omega_dot_des_.setZero();
+    trajectory_active_ = false;
+    RCLCPP_WARN(get_node()->get_logger(),
+      "Cartesian trajectory stream expired; holding last reference pose.");
+  }
+}
+
+void CartesianRobustInvDynController::publishAppliedReference(
+  const rclcpp::Time & time)
+{
+  // Limit additional telemetry to 50 Hz of controller time.
+  const auto ns = time.nanoseconds();
+  if (last_reference_echo_ns_ >= 0 && ns >= last_reference_echo_ns_ &&
+      ns - last_reference_echo_ns_ < 20000000LL)
+  {
+    return;
+  }
+  last_reference_echo_ns_ = ns;
+  auto & m = reference_echo_msg_;
+  m.header.stamp = time;
+  auto & pt = m.points[0];
+  auto put = [](auto & out, const Eigen::Vector3d & v) {
+    out.x = v.x(); out.y = v.y(); out.z = v.z();
+  };
+  put(pt.transforms[0].translation, x_des_eig_);
+  Eigen::Quaterniond orientation(R_des_);
+  pt.transforms[0].rotation.x = orientation.x();
+  pt.transforms[0].rotation.y = orientation.y();
+  pt.transforms[0].rotation.z = orientation.z();
+  pt.transforms[0].rotation.w = orientation.w();
+  put(pt.velocities[0].linear, xdot_des_eig_);
+  put(pt.velocities[0].angular, omega_des_);
+  put(pt.accelerations[0].linear, xddot_des_eig_);
+  put(pt.accelerations[0].angular, omega_dot_des_);
+  reference_echo_pub_->publish(m);
+}
+
 
 bool CartesianRobustInvDynController::readStateInterfaces()
 {
   const auto n = joint_names_.size();
 
+  if (state_interfaces_.size() != 2 * n ||
+      q_.size() != static_cast<Eigen::Index>(n) || qdot_.size() != q_.size()) {
+    return false;
+  }
+
   for (size_t i = 0; i < n; ++i) {
     const auto q_opt = state_interfaces_[i].get_optional();
     const auto qdot_opt = state_interfaces_[n + i].get_optional();
 
-    if (!q_opt.has_value() || !qdot_opt.has_value()) {
+    if (!q_opt.has_value() || !qdot_opt.has_value() ||
+        !std::isfinite(q_opt.value()) || !std::isfinite(qdot_opt.value()) ||
+        std::abs(q_opt.value()) > std::numeric_limits<float>::max() ||
+        std::abs(qdot_opt.value()) > std::numeric_limits<float>::max()) {
       RCLCPP_ERROR_THROTTLE(
         get_node()->get_logger(),
         *get_node()->get_clock(),
@@ -841,13 +1106,10 @@ bool CartesianRobustInvDynController::readStateInterfaces()
 bool CartesianRobustInvDynController::computeCartesianPoseKinematics()
 {
   return kinematics_adapter_.computeTcpPoseKinematics(
-    q_,
-    qdot_,
-    x_,
-    R_,
-    xdot_,
-    omega_,
-    Jop_);
+    q_, qdot_, x_, R_, xdot_, omega_, Jop_) &&
+    Jop_.rows() == 6 && Jop_.cols() == q_.size() &&
+    Jop_.allFinite() && x_.allFinite() && R_.allFinite() &&
+    xdot_.allFinite() && omega_.allFinite();
 }
 
 bool CartesianRobustInvDynController::computeSquareJacobianConditioning()
@@ -855,7 +1117,7 @@ bool CartesianRobustInvDynController::computeSquareJacobianConditioning()
   if (
     Jx_.rows() == 0 ||
     Jx_.cols() == 0 ||
-    Jx_.rows() != Jx_.cols())
+    Jx_.rows() != Jx_.cols() || !Jx_.allFinite())
   {
     jacobian_condition_ = 1.0e12;
     singular_values_.resize(0);
@@ -865,7 +1127,7 @@ bool CartesianRobustInvDynController::computeSquareJacobianConditioning()
   Eigen::JacobiSVD<Eigen::MatrixXd> svd(Jx_);
   singular_values_ = svd.singularValues();
 
-  if (singular_values_.size() == 0) {
+  if (singular_values_.size() == 0 || !singular_values_.allFinite()) {
     jacobian_condition_ = 1.0e12;
     return false;
   }
@@ -873,8 +1135,8 @@ bool CartesianRobustInvDynController::computeSquareJacobianConditioning()
   const double sigma_max = singular_values_(0);
   const double sigma_min = singular_values_(singular_values_.size() - 1);
 
-  if (sigma_min <= 1.0e-9) {
-    jacobian_condition_ = 1.0e12;
+  if (sigma_min <= 1.0e-12) {
+    jacobian_condition_ = std::numeric_limits<double>::infinity();
   } else {
     jacobian_condition_ = sigma_max / sigma_min;
   }
@@ -918,7 +1180,11 @@ bool CartesianRobustInvDynController::computeCartesianInvDynCommand()
     Cx_.size() != static_cast<Eigen::Index>(n) ||
     Gx_.size() != static_cast<Eigen::Index>(n) ||
     Jx_.rows() != static_cast<Eigen::Index>(n) ||
-    Jx_.cols() != static_cast<Eigen::Index>(n))
+    Jx_.cols() != static_cast<Eigen::Index>(n) ||
+    dJx_.rows() != static_cast<Eigen::Index>(n) ||
+    dJx_.cols() != static_cast<Eigen::Index>(n) ||
+    !Mx_.allFinite() || !Cx_.allFinite() || !Gx_.allFinite() ||
+    !Jx_.allFinite() || !dJx_.allFinite())
   {
     RCLCPP_ERROR_THROTTLE(
       get_node()->get_logger(),
@@ -928,7 +1194,18 @@ bool CartesianRobustInvDynController::computeCartesianInvDynCommand()
     return false;
   }
 
-  computeSquareJacobianConditioning();
+  if (!computeSquareJacobianConditioning()) {
+    return false;
+  }
+  // Two independent adapter contexts must represent the same selected task.
+  // Allow the float precision used by the shared core.
+  const double j_scale = std::max(1.0, Jx_.cwiseAbs().maxCoeff());
+  if ((Jx_ - Jop_.topRows(static_cast<Eigen::Index>(n))).cwiseAbs().maxCoeff() >
+      1.0e-4 * j_scale) {
+    RCLCPP_ERROR_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(),
+      1000, "RIDOSC kinematics/dynamics Jacobian mismatch.");
+    return false;
+  }
   computeJacobianColumnNorms();
 
   x_error_ = x_des_eig_ - x_;
@@ -998,8 +1275,9 @@ bool CartesianRobustInvDynController::computeCartesianInvDynCommand()
       kd = kd_orientation_[oi];
     }
 
+    const double ff_i = i < 3 ? xddot_des_eig_(i) : omega_dot_des_(i - 3);
     operational_acceleration_ref_(static_cast<Eigen::Index>(i)) =
-      task_acceleration_scale_ *
+      ff_i + task_acceleration_scale_ *
       (
         kp * operational_error_(static_cast<Eigen::Index>(i)) +
         kd * operational_velocity_error_(static_cast<Eigen::Index>(i))
@@ -1060,50 +1338,47 @@ bool CartesianRobustInvDynController::computeCartesianInvDynCommand()
     operational_wrench_ =
     nominal_wrench_ + robust_wrench_;
 
-    tau_ =
-    Jx_.transpose() * operational_wrench_;
-    
-    // Velocity limiter
-    applyVelocityLimitTorqueFilter(qdot_, tau_);
-
-    // Effort clamp
-    std::ostringstream clamp_oss;
-    clamp_oss << "EFFORT CLAMP SUMMARY: ";
-
-    for (Eigen::Index i = 0; i < tau_.size(); ++i) {
-      if (!std::isfinite(tau_(i))) {
-        tau_(i) = 0.0;
-      }
-
-      const double tau_before_clamp = tau_(i);
-
-      const double limit_i =
-        joint_effort_limits_.size() == tau_.size()
-          ? joint_effort_limits_(i)
-          : effort_limit_;
-
-      tau_(i) = std::clamp(
-        tau_(i),
-        -limit_i,
-        limit_i);
-
-      clamp_oss
-        << "[" << i << " "
-        << joint_names_[static_cast<std::size_t>(i)]
-        << " raw=" << tau_before_clamp
-        << " clamped=" << tau_(i)
-        << " limit=" << limit_i
-        << "] ";
+    if (!operational_wrench_.allFinite()) {
+      return false;
+    }
+    wrench_cmd_ = operational_wrench_;
+    tau_ = Jx_.transpose() * operational_wrench_;
+    if (!tau_.allFinite()) {
+      return false;
+    }
+    // Same telemetry definitions as RAC; neither is added again to tau_.
+    tau_task_ = tau_;
+    gravity_ = Jx_.transpose() * Gx_;
+    if (!gravity_.allFinite() || joint_effort_limits_.size() != tau_.size() ||
+        joint_velocity_limits_.size() != tau_.size()) {
+      return false;
     }
 
-    RCLCPP_INFO_THROTTLE(
-      get_node()->get_logger(),
-      *get_node()->get_clock(),
-      1000,
-      "%s",
-      clamp_oss.str().c_str());
+    // Velocity limiter
+    applyVelocityLimitTorqueFilter(qdot_, tau_);
+    if (!tau_.allFinite()) {
+      return false;
+    }
 
-    tau_task_ = tau_;
+    // Effort clamp: report only saturated joints.
+    std::ostringstream clamp_oss;
+    bool any_clamped = false;
+    for (Eigen::Index i = 0; i < tau_.size(); ++i) {
+      const double raw = tau_(i);
+      const double limit_i =
+        joint_effort_limits_.size() == tau_.size() ? joint_effort_limits_(i) : effort_limit_;
+      tau_(i) = std::clamp(raw, -limit_i, limit_i);
+      if (tau_(i) != raw) {
+        any_clamped = true;
+        clamp_oss << "[" << joint_names_[static_cast<std::size_t>(i)]
+                  << " raw=" << raw << " clamped=" << tau_(i)
+                  << " limit=" << limit_i << "] ";
+      }
+    }
+    if (any_clamped) {
+      RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(),
+        1000, "EFFORT CLAMP SUMMARY: %s", clamp_oss.str().c_str());
+    }
 
   /*
    * Keep old force/moment debug topics compatible.
@@ -1126,12 +1401,6 @@ bool CartesianRobustInvDynController::computeCartesianInvDynCommand()
       moment_cmd_(i) = operational_wrench_(3 + i);
     }
   }
-
-  /*
-   * Optional: compute joint gravity only for the old gravity_torque debug topic.
-   * This is not used in the commanded torque.
-   */
-  (void)dynamics_adapter_.computeGravity(q_, qdot_, gravity_);
 
   q_error_debug_.setZero();
   qdot_error_debug_.setZero();
@@ -1289,6 +1558,18 @@ void CartesianRobustInvDynController::publishFullDebugState()
 
   const auto now = get_node()->now();
 
+  const auto publish_task_debug = [&](auto & pub, auto & msg, const Eigen::VectorXd & value) {
+    if (!pub) return;
+    msg.header.stamp = now;
+    for (Eigen::Index i = 0; i < value.size(); ++i) {
+      msg.effort[static_cast<std::size_t>(i)] = value(i);
+    }
+    pub->publish(msg);
+  };
+  publish_task_debug(sliding_variable_pub_, sliding_variable_msg_, sliding_variable_);
+  publish_task_debug(nominal_wrench_pub_, nominal_wrench_msg_, nominal_wrench_);
+  publish_task_debug(robust_wrench_pub_, robust_wrench_msg_, robust_wrench_);
+
   if (task_force_pub_) {
     task_force_msg_.header.stamp = now;
     task_force_msg_.header.frame_id = fixed_frame_;
@@ -1318,6 +1599,7 @@ void CartesianRobustInvDynController::publishFullDebugState()
       zero_n,
       tau_task_);
 
+    task_torque_msg_.header.stamp = now;
     task_torque_pub_->publish(task_torque_msg_);
   }
 
@@ -1329,6 +1611,7 @@ void CartesianRobustInvDynController::publishFullDebugState()
       zero_n,
       gravity_);
 
+    gravity_torque_msg_.header.stamp = now;
     gravity_torque_pub_->publish(gravity_torque_msg_);
   }
 
@@ -1340,6 +1623,7 @@ void CartesianRobustInvDynController::publishFullDebugState()
       zero_n,
       tau_);
 
+    commanded_torque_msg_.header.stamp = now;
     commanded_torque_pub_->publish(commanded_torque_msg_);
   }
 
@@ -1377,19 +1661,27 @@ void CartesianRobustInvDynController::publishFullDebugState()
       zero_n,
       tau_task_);
 
+    jacobian_column_norms_msg_.header.stamp = now;
     jacobian_column_norms_pub_->publish(jacobian_column_norms_msg_);
   }
 }
 
 bool CartesianRobustInvDynController::writeCommandInterfaces()
 {
-  return write_vector_to_command_interfaces(
-    command_interfaces_,
-    joint_names_,
-    tau_,
-    get_node()->get_logger(),
-    *get_node()->get_clock(),
-    "effort");
+  if (command_interfaces_.size() != joint_names_.size() ||
+      tau_.size() != static_cast<Eigen::Index>(joint_names_.size()) || !tau_.allFinite()) {
+    return false;
+  }
+  // Names/order were checked during activation. Try all writes even when one fails.
+  bool ok = true;
+  for (std::size_t i = 0; i < joint_names_.size(); ++i) {
+    if (!command_interfaces_[i].set_value(tau_(static_cast<Eigen::Index>(i)))) {
+      ok = false;
+      RCLCPP_ERROR_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(),
+        1000, "RIDOSC effort write failed for %s", joint_names_[i].c_str());
+    }
+  }
+  return ok;
 }
 
 bool CartesianRobustInvDynController::expandVector3(
@@ -1415,7 +1707,7 @@ bool CartesianRobustInvDynController::expandVector3(
   output(1) = input[1];
   output(2) = input[2];
 
-  return true;
+  return output.allFinite();
 }
 
 bool CartesianRobustInvDynController::quaternionVectorToRotation(
@@ -1443,7 +1735,7 @@ bool CartesianRobustInvDynController::quaternionVectorToRotation(
     input[1],
     input[2]);
 
-  if (q.norm() < 1e-9) {
+  if (!q.coeffs().allFinite() || !std::isfinite(q.norm()) || q.norm() < 1e-9) {
     std::cerr << "[CartesianRobustInvDynController] Parameter '"
               << field_name
               << "' has invalid near-zero quaternion.\n";

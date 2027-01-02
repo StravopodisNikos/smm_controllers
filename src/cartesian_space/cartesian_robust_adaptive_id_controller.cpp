@@ -715,6 +715,18 @@ CartesianRobustAdaptiveInvDynController::on_configure(
         "~/gravity_torque",
         rclcpp::SystemDefaultsQoS());
 
+    torque_breakdown_pub_ =
+      get_node()->create_publisher<sensor_msgs::msg::JointState>(
+        "~/joint_torque_breakdown", rclcpp::QoS(1).best_effort());
+    torque_breakdown_msg_.name.clear();
+    for (const char * part : {"nominal", "robust", "adaptive", "raw",
+                              "velocity_filter", "effort_clamp", "commanded"}) {
+      for (const auto & joint : joint_names_) {
+        torque_breakdown_msg_.name.emplace_back(std::string(part) + ":" + joint);
+      }
+    }
+    torque_breakdown_msg_.effort.assign(7 * joint_names_.size(), 0.0);
+
     commanded_torque_pub_ =
       get_node()->create_publisher<sensor_msgs::msg::JointState>(
         "~/commanded_torque",
@@ -858,6 +870,8 @@ CartesianRobustAdaptiveInvDynController::on_activate(
   trajectory_active_ = false;
   applied_trajectory_stamp_ns_ = 0;
   last_reference_echo_ns_ = -1;
+  last_torque_breakdown_ns_ = -1;
+  torque_breakdown_sample_ = false;
 
   if (hold_initial_position_ && x_des_.empty()) {
     x_des_eig_ = x_;
@@ -937,12 +951,27 @@ CartesianRobustAdaptiveInvDynController::update(
     return controller_interface::return_type::ERROR;
   }
 
-  if (!computeCartesianInvDynCommand()) {
+  const auto breakdown_now_ns = time.nanoseconds();
+  torque_breakdown_sample_ =
+    publish_full_debug_state_ && torque_breakdown_pub_ &&
+    (last_torque_breakdown_ns_ < 0 ||
+     breakdown_now_ns < last_torque_breakdown_ns_ ||
+     breakdown_now_ns - last_torque_breakdown_ns_ >= 10000000LL);
+  const bool torque_ok = computeCartesianInvDynCommand();
+  if (!torque_ok) {
     tau_.setZero();
   }
 
   if (!writeCommandInterfaces()) {
     return controller_interface::return_type::ERROR;
+  }
+  if (torque_ok && torque_breakdown_sample_ &&
+      std::all_of(torque_breakdown_msg_.effort.begin(),
+                  torque_breakdown_msg_.effort.end(),
+                  [](double v) { return std::isfinite(v); })) {
+    torque_breakdown_msg_.header.stamp = time;
+    torque_breakdown_pub_->publish(torque_breakdown_msg_);
+    last_torque_breakdown_ns_ = breakdown_now_ns;
   }
 
   if (publish_desired_state_) {
@@ -1443,7 +1472,29 @@ bool CartesianRobustAdaptiveInvDynController::computeCartesianInvDynCommand()
   // Joint-space gravity debug contribution induced by the operational gravity vector.
   gravity_ = Jx_.transpose() * Gx_;
 
+  if (torque_breakdown_sample_) {
+    const auto n = joint_names_.size();
+    auto & e = torque_breakdown_msg_.effort;
+    for (std::size_t j = 0; j < n; ++j) {
+      const auto i = static_cast<Eigen::Index>(j);
+      e[j] = Jx_.col(i).dot(nominal_wrench_);
+      e[n + j] = Jx_.col(i).dot(robust_wrench_);
+      e[2 * n + j] = Jx_.col(i).dot(adaptive_wrench_);
+      e[3 * n + j] = tau_(i);
+    }
+  }
+
   applyVelocityLimitTorqueFilter(qdot_, tau_);
+  if (torque_breakdown_sample_) {
+    const auto n = joint_names_.size();
+    auto & e = torque_breakdown_msg_.effort;
+    for (std::size_t j = 0; j < n; ++j) {
+      const double filtered = tau_(static_cast<Eigen::Index>(j));
+      e[4 * n + j] = filtered - e[3 * n + j];
+      // Save the actual post-velocity-filter value until effort clamping completes.
+      e[5 * n + j] = filtered;
+    }
+  }
 
   for (Eigen::Index i = 0; i < tau_.size(); ++i) {
     if (!std::isfinite(tau_(i))) {
@@ -1458,69 +1509,100 @@ bool CartesianRobustAdaptiveInvDynController::computeCartesianInvDynCommand()
     tau_(i) = std::clamp(tau_(i), -limit_i, limit_i);
   }
 
+  if (torque_breakdown_sample_) {
+    const auto n = joint_names_.size();
+    auto & e = torque_breakdown_msg_.effort;
+    for (std::size_t j = 0; j < n; ++j) {
+      const double commanded = tau_(static_cast<Eigen::Index>(j));
+      e[5 * n + j] = commanded - e[5 * n + j];
+      e[6 * n + j] = commanded;
+    }
+  }
+
   return true;
 }
 
 void CartesianRobustAdaptiveInvDynController::updateAdaptiveWrench(
-  const double dt)
+    const double dt)
 {
-  adaptive_wrench_.setZero();
+    adaptive_wrench_.setZero();
 
-  if (!adaptive_enabled_) {
-    return;
-  }
+    // RAC OFF: disable adaptive contribution.
+    if (!adaptive_enabled_) {
+        return;
+    }
 
-  if (dt <= 0.0 || !std::isfinite(dt)) {
-    return;
-  }
+    // Validate N-DOF task-space dimensions.
+    if (adaptive_rho_.size() != sliding_variable_.size() ||
+        adaptive_wrench_.size() != sliding_variable_.size() ||
+        adaptive_gain_.size() != sliding_variable_.size() ||
+        adaptive_leakage_.size() != sliding_variable_.size() ||
+        adaptive_rho_min_.size() != sliding_variable_.size() ||
+        adaptive_rho_max_.size() != sliding_variable_.size())
+    {
+        RCLCPP_WARN_THROTTLE(
+            get_node()->get_logger(),
+            *get_node()->get_clock(),
+            1000,
+            "Adaptive wrench skipped because vector sizes are inconsistent.");
 
-  if (adaptive_rho_.size() != sliding_variable_.size() ||
-      adaptive_gain_.size() != sliding_variable_.size() ||
-      adaptive_leakage_.size() != sliding_variable_.size() ||
-      adaptive_rho_min_.size() != sliding_variable_.size() ||
-      adaptive_rho_max_.size() != sliding_variable_.size())
-  {
-    RCLCPP_WARN_THROTTLE(
-      get_node()->get_logger(),
-      *get_node()->get_clock(),
-      1000,
-      "Adaptive wrench skipped because vector sizes are inconsistent.");
-    return;
-  }
+        return;
+    }
 
-  for (Eigen::Index i = 0; i < sliding_variable_.size(); ++i) {
-    const double abs_s = std::abs(sliding_variable_(i));
+    // Determine whether adaptive integration is permitted.
+    const bool valid_period =
+        std::isfinite(dt) && dt > 0.0;
 
-    // Deadzone:
-    // prevents adaptation from reacting to tiny numerical errors or noise.
-    const double drive =
-      std::max(abs_s - adaptive_deadzone_, 0.0);
+    // Report abnormal timing conditions.
+    if (!std::isfinite(dt) || dt < 0.0) {
+        RCLCPP_WARN_THROTTLE(
+            get_node()->get_logger(),
+            *get_node()->get_clock(),
+            1000,
+            "Invalid adaptive integration period.");
+    }
 
-    // Adaptive uncertainty-bound update:
-    // rho_hat_dot = gamma * max(|s|-deadzone,0) - leakage*rho_hat.
-    // Persistent sliding error increases the estimated uncertainty bound.
-    // Leakage prevents parameter drift and slowly forgets unnecessary compensation.
-    const double rho_dot =
-      adaptive_gain_(i) * drive -
-      adaptive_leakage_(i) * adaptive_rho_(i);
+    for (Eigen::Index i = 0;
+         i < sliding_variable_.size();
+         ++i)
+    {
+        // ==========================================
+        // PART A: Adaptive gain integration
+        // ==========================================
 
-    adaptive_rho_(i) += dt * rho_dot;
+        if (valid_period)
+        {
+            const double abs_s =
+                std::abs(sliding_variable_(i));
 
-    // Projection:
-    // keeps the adaptive uncertainty estimate inside safe configured bounds.
-    adaptive_rho_(i) = std::clamp(
-      adaptive_rho_(i),
-      adaptive_rho_min_(i),
-      adaptive_rho_max_(i));
+            // Original deadzone is RETAINED.
+            const double drive =
+                std::max(abs_s - adaptive_deadzone_, 0.0);
 
-    // Adaptive robust wrench:
-    // F_ad = rho_hat * tanh(kappa*s).
-    // This compensates the estimated residual operational disturbance
-    // in each task-space direction.
-    adaptive_wrench_(i) =
-      adaptive_rho_(i) *
-      std::tanh(tanh_kappa_ * sliding_variable_(i));
-  }
+            // Original adaptation law with leakage.
+            const double rho_dot =
+                adaptive_gain_(i) * drive
+                - adaptive_leakage_(i) * adaptive_rho_(i);
+
+            // Explicit Euler integration.
+            adaptive_rho_(i) += dt * rho_dot;
+
+            // Projection within configured bounds.
+            adaptive_rho_(i) = std::clamp(
+                adaptive_rho_(i),
+                adaptive_rho_min_(i),
+                adaptive_rho_max_(i));
+        }
+
+        // ==========================================
+        // PART B: Adaptive wrench generation
+        // Independent of the integration period.
+        // ==========================================
+
+        adaptive_wrench_(i) =
+            adaptive_rho_(i) *
+            std::tanh(tanh_kappa_ * sliding_variable_(i));
+    }
 }
 
 // ============================================================================

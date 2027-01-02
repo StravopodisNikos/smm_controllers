@@ -94,8 +94,8 @@ controllers:
     joint_velocity_limits: [4.0841]
 
   cartesian_robust_inv_dyn:
-    kp_position: [200.0, 200.0, 200.0]
-    kd_position: [20.0, 20.0, 20.0]
+    kp_position: [300.0, 300.0, 300.0]
+    kd_position: [40.0, 40.0, 40.0]
     kp_orientation: [0.0, 0.0, 0.0]
     kd_orientation: [0.0, 0.0, 0.0]
     # Higher lambda means the sliding variable reacts more strongly to slide error.
@@ -103,14 +103,14 @@ controllers:
     lambda_orientation: [0.0, 0.0, 0.0]
     # F_robust_linear = k1 * s
     # Linear robust damping/stabilizing wrench
-    k1_position: [50.0, 50.0, 50.0]
+    k1_position: [5.0, 5.0, 5.0]
     k1_orientation: [0.0, 0.0, 0.0]
     # F_robust_nonlinear = k2 * tanh(kappa * s)
     # Bounded nonlinear robust wrench - helps reject anatomy/model mismatch without using discontinuous signal
-    k2_position: [50.0, 50.0, 50.0]
+    k2_position: [5.0, 5.0, 5.0]
     k2_orientation: [0.0, 0.0, 0.0]
     # Controls how quickly tanh(kappa*s) saturates
-    tanh_kappa: 25.0
+    tanh_kappa: 1.0
     hold_initial_position: true
     x_des: []
     xdot_des: []
@@ -176,10 +176,10 @@ controllers:
     # K1 gives linear damping/stabilization on the sliding variable.
     # K2 gives bounded robust compensation using tanh as a smooth sign function.
     # ---------------------------------------------------------------------------
-    k1_position: [5.0, 5.0, 5.0]
+    k1_position: [15.0, 15.0, 15.0]
     k1_orientation: [0.0, 0.0, 0.0]
 
-    k2_position: [5.0, 5.0, 5.0]
+    k2_position: [10.0, 10.0, 10.0]
     k2_orientation: [0.0, 0.0, 0.0]
 
     # Smoothness of tanh(kappa*s).
@@ -205,7 +205,7 @@ controllers:
     # Larger values make rho_hat grow faster when sliding error persists.
     # Moderate adaptation speed 20-50.
     # Enough to add residual compensation, not enough to explode through the goal.
-    adaptive_gain_position: [50.0, 50.0, 80.0]
+    adaptive_gain_position: [100.0, 100.0, 160.0]
     adaptive_gain_orientation: [0.0, 0.0, 0.0]
 
     # leakage: controlled forgetting.

@@ -244,6 +244,11 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr
     commanded_torque_pub_;
   sensor_msgs::msg::JointState commanded_torque_msg_;
+  // Atomic torque diagnostic: group-major ordering, preallocated in configure.
+  rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr torque_breakdown_pub_;
+  sensor_msgs::msg::JointState torque_breakdown_msg_;
+  bool torque_breakdown_sample_{false};
+  std::int64_t last_torque_breakdown_ns_{-1};
 
   /// Jacobian condition number.
   rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr
